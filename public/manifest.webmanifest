@@ -1,0 +1,9 @@
+{
+  "name": "VanSaathi School Transport",
+  "short_name": "VanSaathi",
+  "description": "Real-time school van tracking and parent-driver coordination.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f3f6fc",
+  "theme_color": "#1e3a8a"
+}

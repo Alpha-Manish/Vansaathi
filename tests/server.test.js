@@ -1,0 +1,443 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createApp } from "../server/index.js";
+
+async function startTestServer() {
+  const app = createApp({ dbPath: ":memory:", enableTicker: false });
+  await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+  const { port } = app.server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  return { app, baseUrl };
+}
+
+async function loginAs(baseUrl, email, password = "vansaathi123") {
+  const res = await fetch(`${baseUrl}/api/auth/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password })
+  });
+  assert.equal(res.status, 200);
+  const cookie = res.headers.get("set-cookie").split(";")[0];
+  const body = await res.json();
+  return { cookie, user: body.user };
+}
+
+test("unauthenticated requests are rejected with 401", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const res = await fetch(`${baseUrl}/api/state`);
+    assert.equal(res.status, 401);
+  } finally {
+    await app.close();
+  }
+});
+
+test("separate parent and driver sessions synchronize skip notice and acknowledgment", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const parent = await loginAs(baseUrl, "mehta@vansaathi.demo");
+    const driver = await loginAs(baseUrl, "driver@vansaathi.demo");
+
+    assert.equal(parent.user.role, "parent");
+    assert.equal(driver.user.role, "driver");
+
+    // Parent marks Tara's pickup as skipped (dropoff stays unskipped)
+    const noticeRes = await fetch(`${baseUrl}/api/notices`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: parent.cookie },
+      body: JSON.stringify({ studentId: "tara", skips: ["pickup"], note: "Family drop-off" })
+    });
+    assert.equal(noticeRes.status, 200);
+    const parentState = await noticeRes.json();
+    assert.equal(parentState.notices.tara.pickup.note, "Family drop-off");
+    assert.equal(parentState.notices.tara.pickup.seen, null);
+    assert.equal(parentState.notices.tara.dropoff, undefined);
+
+    // Driver sees the notice and marks it seen
+    const driverStateRes = await fetch(`${baseUrl}/api/state`, {
+      headers: { Cookie: driver.cookie }
+    });
+    const driverState = await driverStateRes.json();
+    assert.equal(driverState.notices.tara.pickup.seen, null);
+
+    const seenRes = await fetch(`${baseUrl}/api/notices/seen`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: driver.cookie },
+      body: JSON.stringify({ items: [{ studentId: "tara", leg: "pickup" }] })
+    });
+    assert.equal(seenRes.status, 200);
+
+    // Parent sees the driver's acknowledgment
+    const parentRefresh = await fetch(`${baseUrl}/api/state`, {
+      headers: { Cookie: parent.cookie }
+    });
+    const refreshed = await parentRefresh.json();
+    assert.ok(typeof refreshed.notices.tara.pickup.seen === "number");
+    assert.equal(refreshed.notices.tara.dropoff, undefined);
+  } finally {
+    await app.close();
+  }
+});
+
+test("role-based access control prevents parent from starting trips or adding students", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const parent = await loginAs(baseUrl, "mehta@vansaathi.demo");
+    const tripRes = await fetch(`${baseUrl}/api/trips/vs-01/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: parent.cookie },
+      body: JSON.stringify({ leg: "pickup" })
+    });
+    assert.equal(tripRes.status, 403);
+
+    const adminRes = await fetch(`${baseUrl}/api/admin/students`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: parent.cookie },
+      body: JSON.stringify({ name: "Test", vanId: "vs-01", stopId: "cedar" })
+    });
+    assert.equal(adminRes.status, 403);
+  } finally {
+    await app.close();
+  }
+});
+
+test("admin can view fleet and enroll a new student, driver can start and end trip", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const admin = await loginAs(baseUrl, "admin@vansaathi.demo");
+    const addRes = await fetch(`${baseUrl}/api/admin/students`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: admin.cookie },
+      body: JSON.stringify({ name: "Maya Kapoor", vanId: "vs-01", stopId: "lake" })
+    });
+    assert.equal(addRes.status, 201);
+    const adminState = await addRes.json();
+    assert.equal(adminState.vans.length, 2);
+    assert.ok(adminState.students.some((s) => s.name === "Maya Kapoor"));
+
+    const driver = await loginAs(baseUrl, "driver@vansaathi.demo");
+    const startRes = await fetch(`${baseUrl}/api/trips/vs-01/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: driver.cookie },
+      body: JSON.stringify({ leg: "pickup" })
+    });
+    assert.equal(startRes.status, 200);
+    const started = await startRes.json();
+    assert.equal(started.trips["vs-01"].pickup.phase, "active");
+
+    const endRes = await fetch(`${baseUrl}/api/trips/vs-01/end`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: driver.cookie },
+      body: JSON.stringify({ leg: "pickup" })
+    });
+    assert.equal(endRes.status, 200);
+    const ended = await endRes.json();
+    assert.equal(ended.trips["vs-01"].pickup.phase, "ended");
+  } finally {
+    await app.close();
+  }
+});
+
+
+test("driver GPS is scoped to the assigned active trip and cleared on end or reset", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const [parent, driver, otherDriver, admin] = await Promise.all([
+      loginAs(baseUrl, "mehta@vansaathi.demo"), loginAs(baseUrl, "driver@vansaathi.demo"),
+      loginAs(baseUrl, "driver2@vansaathi.demo"), loginAs(baseUrl, "admin@vansaathi.demo")
+    ]);
+    const post = (who, route, body) => fetch(baseUrl + route, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(who ? { Cookie: who.cookie } : {}) },
+      body: JSON.stringify(body)
+    });
+    const read = async (who) => (await fetch(baseUrl + "/api/state", {
+      headers: { Cookie: who.cookie }
+    })).json();
+    const route = "/api/trips/vs-01";
+    const sample = () => ({ leg: "pickup", lat: 19.071, lng: 72.862, capturedAt: Date.now() });
+    const loc = (who, payload) => post(who, route + "/location", payload);
+    assert.equal((await loc(null, sample())).status, 401);
+    for (const who of [parent, otherDriver, admin]) assert.equal((await loc(who, sample())).status, 403);
+    assert.equal((await loc(driver, { ...sample(), tripStartedAt: Date.now() })).status, 409);
+    const start = async () => {
+      const res = await post(driver, route + "/start", { leg: "pickup" });
+      assert.equal(res.status, 200);
+      const st = await res.json();
+      assert.equal(st.gpsMode, "live");
+      return st.trips["vs-01"].pickup.updated;
+    };
+    const tripStartedAt = await start();
+    for (const bad of [{ lat: "19.071" }, { lng: 181 }, { leg: "bogus" }, { capturedAt: Date.now() - 100000 }]) {
+      assert.equal((await loc(driver, { ...sample(), tripStartedAt, ...bad })).status, 400);
+    }
+    assert.equal((await loc(driver, { ...sample(), tripStartedAt, leg: "dropoff" })).status, 409);
+    assert.equal((await loc(driver, { ...sample(), tripStartedAt: tripStartedAt - 1 })).status, 409);
+    const fix = { ...sample(), tripStartedAt };
+    assert.equal((await loc(driver, fix)).status, 200);
+    assert.equal((await loc(driver, fix)).status, 429);
+    assert.equal((await read(parent)).trips["vs-01"].pickup.location.lat, 19.071);
+    assert.equal((await read(admin)).trips["vs-01"].pickup.location.lng, 72.862);
+    assert.equal((await read(otherDriver)).trips["vs-01"], undefined);
+    assert.equal(app.db.prepare("PRAGMA table_info(trips)").all().some(c => ["lat", "lng"].includes(c.name)), false);
+    assert.equal((await post(parent, "/api/demo/reset", {})).status, 403);
+    assert.equal((await post(driver, route + "/end", { leg: "pickup" })).status, 200);
+    assert.equal((await read(parent)).trips["vs-01"].pickup.location, null);
+    assert.equal((await loc(driver, { ...sample(), tripStartedAt })).status, 409);
+
+    assert.equal((await post(admin, "/api/demo/reset", {})).status, 200);
+    const restarted = await start();
+    assert.equal((await read(parent)).trips["vs-01"].pickup.location, null);
+    assert.equal((await loc(driver, { ...sample(), tripStartedAt: restarted })).status, 200);
+    assert.equal((await post(admin, "/api/demo/reset", {})).status, 200);
+    assert.equal((await read(parent)).trips["vs-01"].pickup.location, null);
+  } finally {
+    await app.close();
+  }
+});
+
+
+test("school calendar manages holidays, upcoming school days, and next-day skip notices", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const admin = await loginAs(baseUrl, "admin@vansaathi.demo");
+    const parent = await loginAs(baseUrl, "mehta@vansaathi.demo");
+    const driver = await loginAs(baseUrl, "driver@vansaathi.demo");
+
+    // Fetch initial state and verify upcoming school days & nextSchoolDay
+    const stateRes = await fetch(`${baseUrl}/api/state`, {
+      headers: { Cookie: parent.cookie }
+    });
+    assert.equal(stateRes.status, 200);
+    const st = await stateRes.json();
+    assert.ok(Array.isArray(st.upcomingSchoolDays) && st.upcomingSchoolDays.length >= 1);
+    assert.ok(st.nextSchoolDay?.day);
+
+    // Parent schedules a skip for the next school day (isolated from today)
+    const nextDay = st.nextSchoolDay.day;
+    const noticeRes = await fetch(`${baseUrl}/api/notices`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: parent.cookie },
+      body: JSON.stringify({ studentId: "tara", skips: ["pickup"], note: "Out of town", day: nextDay })
+    });
+    assert.equal(noticeRes.status, 200);
+    const nextState = await noticeRes.json();
+    assert.equal(nextState.day, nextDay);
+    assert.equal(nextState.notices.tara.pickup.note, "Out of town");
+
+    const todayRes = await fetch(`${baseUrl}/api/state`, {
+      headers: { Cookie: parent.cookie }
+    });
+    const todayState = await todayRes.json();
+    assert.equal(todayState.notices.tara, undefined);
+
+    // Admin marks today as a holiday; driver cannot start trip on a holiday
+    const calRes = await fetch(`${baseUrl}/api/admin/calendar`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: admin.cookie },
+      body: JSON.stringify({ day: st.today, isHoliday: true, label: "Snow Day", activeDay: st.today })
+    });
+    assert.equal(calRes.status, 200);
+    const calState = await calRes.json();
+    assert.equal(calState.dayStatus.isSchoolDay, false);
+    assert.equal(calState.dayStatus.label, "Snow Day");
+
+    const startHolidayRes = await fetch(`${baseUrl}/api/trips/vs-01/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: driver.cookie },
+      body: JSON.stringify({ leg: "pickup" })
+    });
+    assert.equal(startHolidayRes.status, 409);
+  } finally {
+    await app.close();
+  }
+});
+
+
+test("admin can add new family members and students, and history preserves completed trips and notices", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const admin = await loginAs(baseUrl, "admin@vansaathi.demo");
+
+    // Admin adds a new family member
+    const famRes = await fetch(`${baseUrl}/api/admin/families`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: admin.cookie },
+      body: JSON.stringify({ name: "Neha Kapoor", email: "neha@vansaathi.demo" })
+    });
+    assert.equal(famRes.status, 201);
+    const famData = await famRes.json();
+    assert.ok(famData.familyId);
+    assert.ok(famData.state.parents.some((p) => p.email === "neha@vansaathi.demo"));
+
+    // Admin assigns a new student to that family member
+    const stuRes = await fetch(`${baseUrl}/api/admin/students`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: admin.cookie },
+      body: JSON.stringify({
+        name: "Maya Kapoor",
+        vanId: "vs-01",
+        stopId: "lake",
+        parentId: famData.familyId
+      })
+    });
+    assert.equal(stuRes.status, 201);
+
+    // New family member logs in and sees Maya Kapoor
+    const neha = await loginAs(baseUrl, "neha@vansaathi.demo");
+    const nehaStateRes = await fetch(`${baseUrl}/api/state`, {
+      headers: { Cookie: neha.cookie }
+    });
+    const nehaState = await nehaStateRes.json();
+    assert.equal(nehaState.students.length, 1);
+    assert.equal(nehaState.students[0].name, "Maya Kapoor");
+
+    // Maya skips pickup, driver completes trip, history records both
+    await fetch(`${baseUrl}/api/notices`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: neha.cookie },
+      body: JSON.stringify({ studentId: nehaState.students[0].id, skips: ["pickup"], note: "Doctor visit" })
+    });
+
+    const driver = await loginAs(baseUrl, "driver@vansaathi.demo");
+    await fetch(`${baseUrl}/api/trips/vs-01/start`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: driver.cookie },
+      body: JSON.stringify({ leg: "pickup" })
+    });
+    await fetch(`${baseUrl}/api/trips/vs-01/end`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: driver.cookie },
+      body: JSON.stringify({ leg: "pickup" })
+    });
+
+    const histRes = await fetch(`${baseUrl}/api/history`, {
+      headers: { Cookie: neha.cookie }
+    });
+    assert.equal(histRes.status, 200);
+    const hist = await histRes.json();
+    assert.ok(hist.trips.some((t) => t.van_id === "vs-01" && t.phase === "ended"));
+    assert.ok(hist.notices.some((n) => n.student_name === "Maya Kapoor" && n.note === "Doctor visit"));
+  } finally {
+    await app.close();
+  }
+});
+
+test("pickup suggestions protect family ownership and never rewrite the route", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const [owner, other, driver, admin] = await Promise.all([
+      loginAs(baseUrl, "mehta@vansaathi.demo"), loginAs(baseUrl, "shah@vansaathi.demo"),
+      loginAs(baseUrl, "driver@vansaathi.demo"), loginAs(baseUrl, "admin@vansaathi.demo")
+    ]);
+    const call = (who, method, route, body) => fetch(baseUrl + route, {
+      method, headers: { "Content-Type": "application/json", ...(who ? { Cookie: who.cookie } : {}) },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const route = "/api/students/tara/pickup-pin";
+    const point = {lat: 19.066489, lng: 72.854113, landmark: "Main gate"};
+    const state = async who => (await call(who, "GET", "/api/state")).json();
+    const before = await state(driver);
+    assert.equal((await call(null, "PUT", route, point)).status, 401);
+    assert.equal((await call(other, "PUT", route, point)).status, 404);
+    assert.equal((await call(driver, "PUT", route, point)).status, 403);
+    assert.equal((await call(admin, "PUT", route, point)).status, 403);
+    assert.equal((await call(owner, "PUT", route, {...point, lat: 91})).status, 400);
+    assert.equal((await call(owner, "PUT", route, {...point, lat: "19"})).status, 400);
+    assert.equal((await call(owner, "PUT", route, point)).status, 200);
+    const pin = (await state(admin)).pickupSuggestions.tara;
+    assert.equal(pin.landmark, "Main gate");
+    assert.equal(pin.lat, 19.06649);
+    assert.deepEqual((await state(owner)).pickupSuggestions.tara, pin);
+    assert.deepEqual((await state(other)).pickupSuggestions, {});
+    const after = await state(driver);
+    assert.deepEqual(after.pickupSuggestions, {});
+    assert.deepEqual(after.stops, before.stops);
+    assert.deepEqual(after.students, before.students);
+    assert.equal((await call(other, "DELETE", route + "?version=" + pin.createdAt)).status, 404);
+    assert.equal((await call(admin, "DELETE", route + "?version=" + (pin.createdAt - 1))).status, 409);
+    assert.equal((await call(owner, "DELETE", route + "?version=" + pin.createdAt)).status, 200);
+    assert.deepEqual((await state(admin)).pickupSuggestions, {});
+    await call(owner, "PUT", route, point);
+    const pending = (await state(admin)).pickupSuggestions.tara;
+    assert.equal((await call(admin, "DELETE", route + "?version=" + pending.createdAt)).status, 200);
+    await call(owner, "PUT", route, point);
+    app.db.prepare("UPDATE pickup_suggestions SET created_at = 1").run();
+    assert.deepEqual((await state(owner)).pickupSuggestions, {});
+  } finally { await app.close(); }
+});
+
+
+test("admin can enroll a student with a new map/manual stop and guaranteed login account on the van route", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const admin = await loginAs(baseUrl, "admin@vansaathi.demo");
+    const addRes = await fetch(`${baseUrl}/api/admin/students`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: admin.cookie },
+      body: JSON.stringify({
+        name: "Aarav Singh",
+        vanId: "vs-01",
+        account: { email: "aarav.singh@vansaathi.demo" },
+        newStop: { name: "14 Lotus Enclave", x: 185, y: 210, pickupWindow: "7:52–7:56 AM", dropoffWindow: "3:18–3:22 PM" }
+      })
+    });
+    assert.equal(addRes.status, 201);
+    const adminState = await addRes.json();
+
+    const newStop = adminState.stops.find((s) => s.name === "14 Lotus Enclave");
+    assert.ok(newStop);
+    assert.equal(newStop.van_id, "vs-01");
+    assert.equal(newStop.x, 185);
+    assert.equal(newStop.y, 210);
+
+    const newStudent = adminState.students.find((s) => s.name === "Aarav Singh");
+    assert.ok(newStudent);
+    assert.equal(newStudent.stop_id, newStop.id);
+
+    // New student/family account can log in and see their assigned stop on the route
+    const studentUser = await loginAs(baseUrl, "aarav.singh@vansaathi.demo");
+    const stRes = await fetch(`${baseUrl}/api/state`, { headers: { Cookie: studentUser.cookie } });
+    const st = await stRes.json();
+    assert.equal(st.students.length, 1);
+    assert.equal(st.students[0].name, "Aarav Singh");
+    assert.equal(st.stops.find((s) => s.id === st.students[0].stop_id).name, "14 Lotus Enclave");
+  } finally {
+    await app.close();
+  }
+});
+
+
+test("admin can bulk-upload an academic calendar and non-admins are blocked", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const parent = await loginAs(baseUrl, "mehta@vansaathi.demo");
+    const admin = await loginAs(baseUrl, "admin@vansaathi.demo");
+
+    const entries = [
+      { day: "2027-01-26", isHoliday: true, label: "Republic Day" },
+      { day: "2027-01-30", isHoliday: false, label: "Saturday Half-Day" }
+    ];
+
+    const forbidden = await fetch(`${baseUrl}/api/admin/calendar/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: parent.cookie },
+      body: JSON.stringify({ entries })
+    });
+    assert.equal(forbidden.status, 403);
+
+    const okRes = await fetch(`${baseUrl}/api/admin/calendar/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: admin.cookie },
+      body: JSON.stringify({ entries, activeDay: "2027-01-26" })
+    });
+    assert.equal(okRes.status, 200);
+    const data = await okRes.json();
+    assert.equal(data.importedCount, 2);
+    assert.equal(data.state.dayStatus.isSchoolDay, false);
+    assert.equal(data.state.dayStatus.label, "Republic Day");
+    assert.ok(data.state.calendarOverrides.some((o) => o.day === "2027-01-30" && !o.isHoliday));
+  } finally {
+    await app.close();
+  }
+});

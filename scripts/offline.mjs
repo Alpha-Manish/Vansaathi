@@ -1,0 +1,14 @@
+import { readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+const input = resolve("dist");
+const output = resolve(process.argv[2] || "VanSaathi-demo.html");
+let html = await readFile(resolve(input, "index.html"), "utf8");
+const js = html.match(/<script type="module"[^>]*src="([^"]+)"[^>]*><\/script>/);
+const css = html.match(/<link rel="stylesheet"[^>]*href="([^"]+)"[^>]*>/);
+if (!js || !css) throw new Error("Build not found. Run npm run build first.");
+const readAsset = path => readFile(resolve(input,path.replace(/^\//,"")),"utf8");
+const [script, styles] = await Promise.all([readAsset(js[1]),readAsset(css[1])]);
+html = html.replace(js[0],"").replace(css[0],()=>"<style>"+styles+"</style>");
+html = html.replace("</body>",()=>"<script>"+script.replace(/<\/script/gi,"<\\/script")+"</script></body>");
+await writeFile(output, html);
+console.log("Created "+output);
