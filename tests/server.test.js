@@ -139,6 +139,58 @@ test("admin can view fleet and enroll a new student, driver can start and end tr
 });
 
 
+test("rider outcomes stay private, trip-specific, and idempotent", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const [parent, otherFamily, driver, otherDriver, admin] = await Promise.all([
+      loginAs(baseUrl, "mehta@vansaathi.demo"), loginAs(baseUrl, "shah@vansaathi.demo"),
+      loginAs(baseUrl, "driver@vansaathi.demo"), loginAs(baseUrl, "driver2@vansaathi.demo"),
+      loginAs(baseUrl, "admin@vansaathi.demo")
+    ]);
+    const headers = (who) => ({ "Content-Type": "application/json", ...(who ? { Cookie: who.cookie } : {}) });
+    const post = (who, route, body) => fetch(baseUrl + route, {
+      method: "POST", headers: headers(who), body: JSON.stringify(body)
+    });
+    const read = async (who) => (await fetch(baseUrl + "/api/state", { headers: headers(who) })).json();
+    const day = (await read(parent)).today;
+    await post(admin, "/api/admin/calendar", { day, isHoliday: false, label: "QA working day" });
+    const route = "/api/trips/vs-01";
+    const write = (who, extra = {}) => post(who, route + "/rider-status",
+      { day, studentId: "tara", leg: "pickup", status: "picked_up", ...extra });
+    assert.equal((await write(null)).status, 401);
+    for (const who of [parent, otherDriver, admin]) assert.equal((await write(who)).status, 403);
+    assert.equal((await write(driver)).status, 409);
+    assert.equal((await post(otherFamily, "/api/notices", { studentId: "arav", skips: ["pickup"], day })).status, 200);
+    assert.equal((await post(driver, route + "/start", { leg: "pickup" })).status, 200);
+    assert.equal((await write(driver, { studentId: "arav" })).status, 409);
+    assert.equal((await write(driver, { studentId: "rohan" })).status, 404);
+    assert.equal((await write(driver, { status: "dropped_off" })).status, 400);
+    assert.equal((await write(driver, { day: "1999-01-01" })).status, 409);
+    assert.equal((await write(driver)).status, 200);
+    const first = (await read(parent)).riderStatuses.tara.pickup;
+    assert.equal(first.status, "picked_up");
+    assert.ok(Number.isSafeInteger(first.recordedAt));
+    assert.deepEqual(Object.keys(first).sort(), ["recordedAt", "status"]);
+    assert.equal((await write(driver)).status, 200);
+    assert.deepEqual((await read(parent)).riderStatuses.tara.pickup, first);
+    assert.equal((await read(otherFamily)).riderStatuses.tara, undefined);
+    assert.equal((await read(otherDriver)).riderStatuses.tara, undefined);
+    assert.equal((await read(admin)).riderStatuses.tara.pickup.status, "picked_up");
+    assert.equal(app.db.prepare("SELECT recorded_by FROM rider_trip_statuses").get().recorded_by, driver.user.id);
+    assert.equal((await post(driver, route + "/end", { leg: "pickup" })).status, 200);
+    assert.equal((await write(driver)).status, 409);
+    assert.equal((await post(driver, route + "/start", { leg: "dropoff" })).status, 200);
+    assert.equal((await write(driver, { leg: "dropoff", status: "dropped_off" })).status, 200);
+    const both = (await read(parent)).riderStatuses.tara;
+    assert.deepEqual(both.pickup, first);
+    assert.equal(both.dropoff.status, "dropped_off");
+    assert.equal((await post(admin, "/api/demo/reset", {})).status, 200);
+    assert.equal((await read(parent)).riderStatuses.tara, undefined);
+  } finally {
+    await app.close();
+  }
+});
+
 test("driver GPS is scoped to the assigned active trip and cleared on end or reset", async () => {
   const { app, baseUrl } = await startTestServer();
   try {
@@ -437,6 +489,187 @@ test("admin can bulk-upload an academic calendar and non-admins are blocked", as
     assert.equal(data.state.dayStatus.isSchoolDay, false);
     assert.equal(data.state.dayStatus.label, "Republic Day");
     assert.ok(data.state.calendarOverrides.some((o) => o.day === "2027-01-30" && !o.isHoliday));
+  } finally {
+    await app.close();
+  }
+});
+
+
+test("skip acknowledgment is assigned-driver-only, idempotent, revision-bound, and isolated per child/trip", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const parent1 = await loginAs(baseUrl, "mehta@vansaathi.demo");
+    const parent2 = await loginAs(baseUrl, "shah@vansaathi.demo");
+    const driver1 = await loginAs(baseUrl, "driver@vansaathi.demo");
+    const driver2 = await loginAs(baseUrl, "driver2@vansaathi.demo");
+    const admin = await loginAs(baseUrl, "admin@vansaathi.demo");
+
+    // Two students at the same stop (cedar): Tara skips pickup+dropoff, Arav skips pickup
+    await fetch(`${baseUrl}/api/notices`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: parent1.cookie },
+      body: JSON.stringify({ studentId: "tara", skips: ["pickup", "dropoff"], note: "Morning trip" })
+    });
+    const aravRes = await fetch(`${baseUrl}/api/notices`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: parent2.cookie },
+      body: JSON.stringify({ studentId: "arav", skips: ["pickup"], note: "Arav away" })
+    });
+    assert.equal(aravRes.status, 200);
+
+    const dState = await (await fetch(`${baseUrl}/api/state`, { headers: { Cookie: driver1.cookie } })).json();
+    const initialRev = dState.notices.tara.pickup.created;
+
+    // Non-assigned driver, parent, and admin are blocked (403)
+    for (const denied of [parent1, driver2, admin]) {
+      const r = await fetch(`${baseUrl}/api/notices/seen`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: denied.cookie },
+        body: JSON.stringify({ items: [{ studentId: "tara", leg: "pickup", createdAt: initialRev }] })
+      });
+      assert.equal(r.status, 403);
+    }
+
+    // Assigned driver acknowledges Tara's pickup
+    const ack1 = await fetch(`${baseUrl}/api/notices/seen`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: driver1.cookie },
+      body: JSON.stringify({ items: [{ studentId: "tara", leg: "pickup", createdAt: initialRev }] })
+    });
+    assert.equal(ack1.status, 200);
+    const ackState1 = await ack1.json();
+    const firstSeenAt = ackState1.notices.tara.pickup.seen;
+    assert.equal(typeof firstSeenAt, "number");
+    // Isolation: Tara dropoff and Arav pickup remain unacknowledged
+    assert.equal(ackState1.notices.tara.dropoff.seen, null);
+    assert.equal(ackState1.notices.arav.pickup.seen, null);
+
+    // Duplicate tap is idempotent and keeps original timestamp
+    const ackDup = await fetch(`${baseUrl}/api/notices/seen`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: driver1.cookie },
+      body: JSON.stringify({ items: [{ studentId: "tara", leg: "pickup", createdAt: initialRev }] })
+    });
+    assert.equal(ackDup.status, 200);
+    const ackDupState = await ackDup.json();
+    assert.equal(ackDupState.notices.tara.pickup.seen, firstSeenAt);
+
+    // Parent edits Tara's pickup note -> new revision, acknowledgment cleared
+    const editRes = await fetch(`${baseUrl}/api/notices`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: parent1.cookie },
+      body: JSON.stringify({ studentId: "tara", skips: ["pickup", "dropoff"], note: "Updated note" })
+    });
+    assert.equal(editRes.status, 200);
+    const editState = await editRes.json();
+    const newRev = editState.notices.tara.pickup.created;
+    assert.ok(newRev > initialRev);
+    assert.equal(editState.notices.tara.pickup.seen, null);
+
+    // Stale acknowledgment using old revision is rejected (409)
+    const staleAck = await fetch(`${baseUrl}/api/notices/seen`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: driver1.cookie },
+      body: JSON.stringify({ items: [{ studentId: "tara", leg: "pickup", createdAt: initialRev }] })
+    });
+    assert.equal(staleAck.status, 409);
+
+    // Fresh acknowledgment with latest revision succeeds
+    const freshAck = await fetch(`${baseUrl}/api/notices/seen`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: driver1.cookie },
+      body: JSON.stringify({ items: [{ studentId: "tara", leg: "pickup", createdAt: newRev }] })
+    });
+    assert.equal(freshAck.status, 200);
+    const freshState = await freshAck.json();
+    assert.equal(typeof freshState.notices.tara.pickup.seen, "number");
+  } finally {
+    await app.close();
+  }
+});
+
+
+test("morning pickup supports undo-start, stop arrival, individual outcomes, and scoped school arrival", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const driver = await loginAs(baseUrl, "driver@vansaathi.demo");
+    const parentMehta = await loginAs(baseUrl, "mehta@vansaathi.demo"); // Tara & Kabir
+    const parentShah = await loginAs(baseUrl, "shah@vansaathi.demo");   // Arav
+    const parentRao = await loginAs(baseUrl, "rao@vansaathi.demo");     // Nina
+
+    const post = (who, route, body = {}) =>
+      fetch(baseUrl + route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: who.cookie },
+        body: JSON.stringify(body)
+      });
+
+    // Parent Rao skips Nina and driver acknowledges before starting
+    await post(parentRao, "/api/notices", { studentId: "nina", skips: ["pickup"], note: "Family ride" });
+    const d0 = await (await fetch(`${baseUrl}/api/state`, { headers: { Cookie: driver.cookie } })).json();
+    await post(driver, "/api/notices/seen", {
+      items: [{ studentId: "nina", leg: "pickup", createdAt: d0.notices.nina.pickup.created }]
+    });
+
+    // Accidental start -> undo-start -> preserves skip & ack, returns to idle
+    const start1 = await post(driver, "/api/trips/vs-01/start", { leg: "pickup" });
+    assert.equal(start1.status, 200);
+    const startState1 = await start1.json();
+    assert.equal(startState1.trips["vs-01"].pickup.canUndoStart, true);
+
+    const undoRes = await post(driver, "/api/trips/vs-01/undo-start", { leg: "pickup" });
+    assert.equal(undoRes.status, 200);
+    const undoState = await undoRes.json();
+    assert.equal(undoState.trips["vs-01"].pickup.phase, "idle");
+    assert.ok(typeof undoState.notices.nina.pickup.seen === "number");
+
+    // Start again -> arrive at Cedar Court -> undo-start is now blocked (409)
+    await post(driver, "/api/trips/vs-01/start", { leg: "pickup" });
+    const arrRes = await post(driver, "/api/trips/vs-01/arrive-stop", { leg: "pickup", stopId: "cedar" });
+    assert.equal(arrRes.status, 200);
+    const arrState = await arrRes.json();
+    assert.ok(typeof arrState.stopArrivals["vs-01"].pickup.cedar === "number");
+    assert.equal(arrState.trips["vs-01"].pickup.canUndoStart, false);
+    assert.equal((await post(driver, "/api/trips/vs-01/undo-start", { leg: "pickup" })).status, 409);
+
+    // Two children at Cedar Court get different outcomes: Tara picked_up, Arav not_picked_up
+    const today = arrState.today;
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "pickup", status: "picked_up" })).status,
+      200
+    );
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/rider-status", { studentId: "arav", day: today, leg: "pickup", status: "not_picked_up" })).status,
+      200
+    );
+
+    // School arrival blocked while Kabir is still unresolved (409)
+    assert.equal((await post(driver, "/api/trips/vs-01/arrive-school")).status, 409);
+
+    // Resolve Kabir -> arrive-school succeeds and is idempotent
+    await post(driver, "/api/trips/vs-01/arrive-stop", { leg: "pickup", stopId: "park" });
+    await post(driver, "/api/trips/vs-01/rider-status", { studentId: "kabir", day: today, leg: "pickup", status: "picked_up" });
+
+    const school1 = await post(driver, "/api/trips/vs-01/arrive-school");
+    assert.equal(school1.status, 200);
+    const schoolState1 = await school1.json();
+    const arrivedTs = schoolState1.trips["vs-01"].pickup.schoolArrivedAt;
+    assert.equal(typeof arrivedTs, "number");
+
+    const schoolDup = await (await post(driver, "/api/trips/vs-01/arrive-school")).json();
+    assert.equal(schoolDup.trips["vs-01"].pickup.schoolArrivedAt, arrivedTs);
+
+    // Eligible family (Mehta: Tara & Kabir picked_up) sees school arrival
+    const mehtaState = await (await fetch(`${baseUrl}/api/state`, { headers: { Cookie: parentMehta.cookie } })).json();
+    assert.equal(mehtaState.trips["vs-01"].pickup.schoolArrivedAt, arrivedTs);
+
+    // Ineligible families (Shah: Arav not_picked_up; Rao: Nina skipped) do NOT receive school arrival
+    const shahState = await (await fetch(`${baseUrl}/api/state`, { headers: { Cookie: parentShah.cookie } })).json();
+    assert.equal(shahState.trips["vs-01"].pickup.schoolArrivedAt, null);
+    assert.equal(shahState.riderStatuses.arav.pickup.status, "not_picked_up");
+
+    const raoState = await (await fetch(`${baseUrl}/api/state`, { headers: { Cookie: parentRao.cookie } })).json();
+    assert.equal(raoState.trips["vs-01"].pickup.schoolArrivedAt, null);
   } finally {
     await app.close();
   }

@@ -1,13 +1,14 @@
 import React, { useState } from "react";
 import { api } from "../api/client.js";
+import { usePrefs } from "../hooks/usePreferences.js";
 import { formatShortDay } from "./TripToolbar.jsx";
 import { HistoryCard } from "./HistoryCard.jsx";
 import { PickupPinCard } from "./PickupPinCard.jsx";
 import { Icon } from "./Icon.jsx";
 
-const TRIPS = { pickup: "Morning pickup", dropoff: "Afternoon drop-off" };
-
 export function ParentView({ studentId, leg, state, onStateUpdate, onSelectDay, onNotify }) {
+  const { t, intlLocale } = usePrefs();
+  const TRIPS = { pickup: t("pickup"), dropoff: t("dropoff") };
   const student = state.students.find((s) => s.id === studentId);
   if (!student) return null;
 
@@ -20,6 +21,7 @@ export function ParentView({ studentId, leg, state, onStateUpdate, onSelectDay, 
   const [saving, setSaving] = useState(false);
 
   const currentTrip = state.trips[student.van_id]?.[leg] || { phase: "idle", tick: 0 };
+  const rideStatus = state.riderStatuses?.[student.id]?.[leg];
   const isSkippingCurrentLeg = Boolean(notices[leg]);
   const isHoliday = state.dayStatus && !state.dayStatus.isSchoolDay;
   const nextDayLabel = state.nextSchoolDay
@@ -128,11 +130,38 @@ export function ParentView({ studentId, leg, state, onStateUpdate, onSelectDay, 
             </div>
           </div>
         )}
+        <p className="sub rider-family-status" role="status">
+          <strong>{TRIPS[leg]}: </strong>
+          {rideStatus ? (
+            <>
+              {rideStatus.status === "picked_up"
+                ? t("pickedUp")
+                : rideStatus.status === "not_picked_up"
+                ? t("notPickedUp")
+                : t("droppedOff")}
+              {" · "}
+              <time dateTime={new Date(rideStatus.recordedAt).toISOString()}>
+                {new Intl.DateTimeFormat(intlLocale, { hour: "numeric", minute: "2-digit" }).format(rideStatus.recordedAt)}
+              </time>
+            </>
+          ) : "Not confirmed by driver"}
+        </p>
+        {leg === "pickup" && currentTrip.schoolArrivedAt && rideStatus?.status === "picked_up" && (
+          <div className="feedback" role="status">
+            <Icon name="school" size={16} />
+            <span>
+              {t("childVanArrivedSchool")} ·{" "}
+              <time dateTime={new Date(currentTrip.schoolArrivedAt).toISOString()}>
+                {new Intl.DateTimeFormat(intlLocale, { hour: "numeric", minute: "2-digit" }).format(currentTrip.schoolArrivedAt)}
+              </time>
+            </span>
+          </div>
+        )}
       </section>
 
       <section id="change-of-plans" tabIndex={-1} className="panel side-panel">
-        <p className="eyebrow">{formatShortDay(state.day, state.today).toUpperCase()}</p>
-        <h2>Change of plans?</h2>
+        <p className="eyebrow">{state.day === state.today ? t("today") : formatShortDay(state.day, state.today, intlLocale)}</p>
+        <h2>{t("changeOfPlans")}</h2>
         <p className="sub">
           {isHoliday
             ? `No van service on ${formatShortDay(state.day, state.today)} (${state.dayStatus.label}).`
@@ -159,10 +188,21 @@ export function ParentView({ studentId, leg, state, onStateUpdate, onSelectDay, 
                   }}
                 />
                 <span>
-                  Skip {tripLeg === "pickup" ? "morning pickup" : "afternoon drop-off"}
+                  {tripLeg === "pickup" ? t("skipPickup") : t("skipDropoff")}
                   {savedNotice && (
                     <small className={savedNotice.seen != null ? "seen" : "pending"}>
-                      {savedNotice.seen != null ? "✓ Seen by driver" : "⏳ Waiting for driver"}
+                      {savedNotice.seen != null
+                        ? `✓ ${t("acknowledgedByDriver")} · ${new Intl.DateTimeFormat(intlLocale, {
+                            hour: "numeric",
+                            minute: "2-digit"
+                          }).format(savedNotice.seen)}`
+                        : `⏳ ${t("awaitingAck")}`}
+                      {" · "}
+                      {student.name}
+                      {" · "}
+                      {state.day === state.today
+                        ? t("today")
+                        : formatShortDay(state.day, state.today, intlLocale)}
                     </small>
                   )}
                 </span>
@@ -191,7 +231,7 @@ export function ParentView({ studentId, leg, state, onStateUpdate, onSelectDay, 
           />
 
           <button className="primary" type="submit" disabled={saving || isHoliday}>
-            <span>{saving ? "Saving..." : "Save availability"}</span>
+            <span>{saving ? t("saving") : t("saveAvailability")}</span>
             <Icon name="arrow" size={18} />
           </button>
 

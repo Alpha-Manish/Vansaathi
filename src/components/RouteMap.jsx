@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { school as defaultSchool } from "../data/demo.js";
 import { pointAt } from "../domain/transport.js";
+import { usePrefs } from "../hooks/usePreferences.js";
 import { Icon } from "./Icon.jsx";
 
 const streets = [
@@ -37,6 +38,7 @@ export function RouteMap({
   pickedPoint = null,
   onPickPoint = null
 }) {
+  const { t, intlLocale } = usePrefs();
   const svgRef = useRef(null);
   const active = trip.phase === "active";
   const simulated = gpsMode === "simulated";
@@ -56,12 +58,18 @@ export function RouteMap({
 
   const status =
     active && marker
-      ? (simulated ? "Simulated position" : "Live GPS")
+      ? simulated
+        ? t("statusInMotion")
+        : t("statusLiveGps")
       : active
-      ? (simulated ? "No remaining stops" : stale ? "GPS signal stale" : "Waiting for GPS")
+      ? simulated
+        ? t("statusNoStops")
+        : stale
+        ? t("statusGpsStale")
+        : t("statusWaitingGps")
       : trip.phase === "ended"
-      ? "Trip complete"
-      : "Not started";
+      ? t("statusComplete")
+      : t("statusNotStarted");
 
   const path = points.map((p) => `${p.x},${p.y}`).join(" ");
 
@@ -83,8 +91,8 @@ export function RouteMap({
     <section className="panel map-panel" aria-label="Trip tracking">
       <div className="panel-head">
         <div>
-          <p className="eyebrow">THE JOURNEY</p>
-          <h2>Van location</h2>
+          <p className="eyebrow">{t("journeyEyebrow")}</p>
+          <h2>{t("vanLocation")}</h2>
         </div>
         <span className={`pill ${active && marker ? "live" : trip.phase === "ended" ? "done" : ""}`}>
           {active && marker && <i />}
@@ -237,13 +245,18 @@ export function RouteMap({
             <Icon name="lock" size={16} />
             <span>
               {trip.phase === "ended"
-                ? "Location sharing ended"
-                : "Position appears when the trip starts"}
+                ? t("locationEnded")
+                : t("locationWaiting")}
             </span>
           </div>
         )}
       </div>
 
+      {!simulated && (
+        <p className="sub map-fallback-note">
+          This is a route sketch, not a street map. Your stop details and trip actions work without Google Maps.
+        </p>
+      )}
       <div className="map-foot">
         <span>
           <Icon name="van" size={16} /> {vanCode}

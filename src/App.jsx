@@ -1,12 +1,14 @@
-import React, { Suspense, lazy, useEffect, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { api } from "./api/client.js";
 import { computeRoutePoints, computeRouteStops } from "./domain/transport.js";
 import { useTransport } from "./hooks/useTransport.js";
+import { PrefsContext, usePrefsState } from "./hooks/usePreferences.js";
 import { Header } from "./components/Header.jsx";
 import { TripToolbar } from "./components/TripToolbar.jsx";
 import { Icon } from "./components/Icon.jsx";
 import { RouteMap } from "./components/RouteMap.jsx";
 import { LoginView } from "./components/LoginView.jsx";
+import { SettingsPanel } from "./components/SettingsPanel.jsx";
 import { ResetModal, Toast } from "./components/FeedbackUI.jsx";
 
 const ParentView = lazy(() =>
@@ -23,13 +25,17 @@ const TRIPS = { pickup: "Morning pickup", dropoff: "Afternoon drop-off" };
 
 export function App() {
   const { user, state, setState, selectDay, loading, error, login, logout } = useTransport();
+  const prefsValue = usePrefsState(user?.id);
+  const { t, intlLocale } = prefsValue;
   const [leg, setLeg] = useState("pickup");
   const [studentId, setStudentId] = useState("");
   const [selectedVanId, setSelectedVanId] = useState("");
   const [toast, setToast] = useState("");
   const [resetOpen, setResetOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [pickMode, setPickMode] = useState(false);
   const [pickedPoint, setPickedPoint] = useState(null);
+  const settingsBtnRef = useRef(null);
 
   useEffect(() => {
     if (!toast) return;
@@ -91,7 +97,7 @@ export function App() {
           0
         );
 
-  const range = new Intl.DateTimeFormat(undefined, {
+  const range = new Intl.DateTimeFormat(intlLocale, {
     weekday: "long",
     month: "long",
     day: "numeric"
@@ -140,12 +146,14 @@ export function App() {
   }
 
   return (
-    <>
+    <PrefsContext.Provider value={prefsValue}>
       <Header
         user={user}
-        activeTripLabel={activeLeg ? TRIPS[activeLeg] : ""}
+        activeTripLabel={activeLeg ? t(activeLeg) : ""}
         unreadCount={unreadCount}
         onLogout={logout}
+        onOpenSettings={() => setSettingsOpen(true)}
+        settingsBtnRef={settingsBtnRef}
       />
 
       <main className="shell">
@@ -156,17 +164,17 @@ export function App() {
             </p>
             <h1>
               {user.role === "admin"
-                ? "Fleet operations."
+                ? t("heroAdminTitle")
                 : user.role === "driver"
-                ? "Today’s route."
-                : "Know where the van is."}
+                ? t("heroDriverTitle")
+                : t("heroParentTitle")}
             </h1>
             <p>
               {user.role === "admin"
-                ? "Monitor live vans, stops, and student enrollment across your school."
+                ? t("heroAdminSub")
                 : user.role === "driver"
-                ? "Review parent updates and manage active trip tracking."
-                : "Follow today’s ride and keep the driver up to date."}
+                ? t("heroDriverSub")
+                : t("heroParentSub")}
             </p>
           </div>
         </div>
@@ -186,7 +194,7 @@ export function App() {
         {user.role === "parent" && (
           <a className="mobile-plan-link" href="#change-of-plans">
             <Icon name="chat" size={17} />
-            <span>Change today’s pickup or drop-off</span>
+            <span>{t("mobilePlanLink")}</span>
             <Icon name="arrow" size={15} />
           </a>
         )}
@@ -244,11 +252,11 @@ export function App() {
 
         <footer>
           <span>
-            <Icon name="lock" size={15} /> Real-time session sync · {state.gpsMode === "simulated" ? "simulated GPS" : "driver GPS during active trips only"}
+            <Icon name="lock" size={15} /> {t("footerNote")}
           </span>
           {user.role === "admin" && (
             <button type="button" className="reset" onClick={() => setResetOpen(true)}>
-              Reset today's demo
+              {t("resetDemo")}
             </button>
           )}
         </footer>
@@ -260,6 +268,13 @@ export function App() {
         onCancel={() => setResetOpen(false)}
         onConfirm={handleReset}
       />
-    </>
+      <SettingsPanel
+        open={settingsOpen}
+        user={user}
+        onClose={() => setSettingsOpen(false)}
+        onLogout={logout}
+        returnFocusRef={settingsBtnRef}
+      />
+    </PrefsContext.Provider>
   );
 }

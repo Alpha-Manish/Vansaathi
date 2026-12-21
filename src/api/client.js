@@ -45,6 +45,31 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ leg })
     }),
+  undoStart: (vanId, leg) =>
+    request(`/api/trips/${encodeURIComponent(vanId)}/undo-start`, {
+      method: "POST",
+      body: JSON.stringify({ leg })
+    }),
+  arriveStop: (vanId, leg, stopId) =>
+    request(`/api/trips/${encodeURIComponent(vanId)}/arrive-stop`, {
+      method: "POST",
+      body: JSON.stringify({ leg, stopId })
+    }),
+  arriveSchool: (vanId) =>
+    request(`/api/trips/${encodeURIComponent(vanId)}/arrive-school`, {
+      method: "POST",
+      body: JSON.stringify({})
+    }),
+  recordRiderStatus: (vanId, studentId, day, leg, status) =>
+    request(`/api/trips/${encodeURIComponent(vanId)}/rider-status`, {
+      method: "POST",
+      body: JSON.stringify({
+        studentId,
+        day,
+        leg,
+        status: status || (leg === "pickup" ? "picked_up" : "dropped_off")
+      })
+    }),
   sendLocation: (vanId, leg, position, tripStartedAt, signal) =>
     request(`/api/trips/${encodeURIComponent(vanId)}/location`, {
       method: "POST",

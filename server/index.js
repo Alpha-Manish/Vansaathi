@@ -158,6 +158,53 @@ function buildScopedState(db, user, gpsMode, latestFix, requestedDay) {
     };
   }
 
+  const stopArrivals = Object.create(null);
+  if (vanIds.length) {
+    const arrRows = db
+      .prepare(
+        `SELECT van_id, leg, stop_id, arrived_at FROM stop_arrivals WHERE day = ? AND van_id IN (${vanIds.map(() => "?").join(",")})`
+      )
+      .all(day, ...vanIds);
+    for (const row of arrRows) {
+      stopArrivals[row.van_id] ??= { pickup: {}, dropoff: {} };
+      stopArrivals[row.van_id][row.leg][row.stop_id] = row.arrived_at;
+    }
+  }
+
+  const riderStatuses = Object.create(null);
+  if (studentIds.length) {
+    const rows = db.prepare(
+      `SELECT r.student_id, r.leg, r.status, r.recorded_at
+       FROM rider_trip_statuses r JOIN students s ON s.id = r.student_id AND s.van_id = r.van_id
+       WHERE r.day = ? AND r.student_id IN (${studentIds.map(() => "?").join(",")})`
+    ).all(day, ...studentIds);
+    for (const row of rows) {
+      riderStatuses[row.student_id] ??= {};
+      riderStatuses[row.student_id][row.leg] = { status: row.status, recordedAt: row.recorded_at };
+    }
+  }
+
+  for (const row of tripsRows) {
+    if (!tripsByVan[row.van_id]) continue;
+    const hasArrival = Boolean(
+      db.prepare("SELECT 1 FROM stop_arrivals WHERE van_id = ? AND day = ? AND leg = ?").get(row.van_id, day, row.leg)
+    );
+    const hasStatus = Boolean(
+      db.prepare("SELECT 1 FROM rider_trip_statuses WHERE van_id = ? AND day = ? AND leg = ?").get(row.van_id, day, row.leg)
+    );
+    const eligibleForSchoolArrival =
+      user.role !== "parent" ||
+      students.some(
+        (s) => s.van_id === row.van_id && riderStatuses[s.id]?.pickup?.status === "picked_up"
+      );
+    tripsByVan[row.van_id][row.leg] = {
+      ...tripsByVan[row.van_id][row.leg],
+      canUndoStart: row.phase === "active" && !hasArrival && !hasStatus,
+      schoolArrivedAt:
+        row.leg === "pickup" && eligibleForSchoolArrival ? row.school_arrived_at || null : null
+    };
+  }
+
   const drivers =
     user.role === "admin"
       ? db
@@ -188,9 +235,11 @@ function buildScopedState(db, user, gpsMode, latestFix, requestedDay) {
     school,
     vans,
     stops,
+    stopArrivals,
     students,
     trips: tripsByVan,
     notices: noticesByStudent,
+    riderStatuses,
     pickupSuggestions,
     drivers,
     parents
@@ -436,16 +485,17 @@ export function createApp({
             );
           } else {
             const existing = db
-              .prepare("SELECT note, seen_at FROM notices WHERE student_id = ? AND day = ? AND leg = ?")
+              .prepare("SELECT note, created_at, seen_at FROM notices WHERE student_id = ? AND day = ? AND leg = ?")
               .get(studentId, day, leg);
             if (!existing) {
               db.prepare(
                 "INSERT INTO notices (student_id, day, leg, note, created_at, seen_at, seen_by) VALUES (?, ?, ?, ?, ?, NULL, NULL)"
               ).run(studentId, day, leg, note, now);
             } else if (existing.note !== note) {
+              const revision = Math.max(now, Number(existing.created_at || 0) + 1);
               db.prepare(
                 "UPDATE notices SET note = ?, created_at = ?, seen_at = NULL, seen_by = NULL WHERE student_id = ? AND day = ? AND leg = ?"
-              ).run(note, now, studentId, day, leg);
+              ).run(note, revision, studentId, day, leg);
             }
           }
         }
@@ -456,28 +506,206 @@ export function createApp({
       if (path === "/api/notices/seen" && method === "POST") {
         const user = getSessionUser(db, req);
         if (!user) return sendJson(res, 401, { error: "Not authenticated" });
-        if (user.role === "parent") return sendJson(res, 403, { error: "Forbidden" });
+        if (user.role !== "driver") {
+          return sendJson(res, 403, { error: "Only the assigned driver can acknowledge skips" });
+        }
 
         const body = await readJsonBody(req);
         const items = Array.isArray(body.items)
           ? body.items
-          : [{ studentId: body.studentId, leg: body.leg }];
+          : [{ studentId: body.studentId, leg: body.leg, createdAt: body.createdAt }];
         const day = normalizeDay(body.day);
         const now = Date.now();
 
         for (const item of items) {
+          if (item.leg !== "pickup" && item.leg !== "dropoff") {
+            return sendJson(res, 400, { error: "Invalid trip leg" });
+          }
           const student = db.prepare("SELECT * FROM students WHERE id = ?").get(item.studentId);
-          if (!student) continue;
-          if (user.role === "driver") {
-            const van = db.prepare("SELECT * FROM vans WHERE id = ? AND driver_id = ?").get(student.van_id, user.id);
-            if (!van) return sendJson(res, 403, { error: "Forbidden" });
+          if (!student) {
+            return sendJson(res, 404, { error: "Student not found" });
+          }
+          const van = db
+            .prepare("SELECT * FROM vans WHERE id = ? AND driver_id = ? AND school_id = ?")
+            .get(student.van_id, user.id, user.school_id);
+          if (!van) {
+            return sendJson(res, 403, { error: "Only the assigned driver can acknowledge skips" });
+          }
+          const existing = db
+            .prepare("SELECT created_at, seen_at FROM notices WHERE student_id = ? AND day = ? AND leg = ?")
+            .get(item.studentId, day, item.leg);
+          if (!existing) {
+            return sendJson(res, 404, { error: "Skip notice not found" });
+          }
+          if (
+            item.createdAt !== undefined &&
+            item.createdAt !== null &&
+            existing.created_at !== Number(item.createdAt)
+          ) {
+            return sendJson(res, 409, {
+              error: "This skip notice was updated. Please review the latest version before acknowledging."
+            });
           }
           db.prepare(
-            "UPDATE notices SET seen_at = COALESCE(seen_at, ?), seen_by = COALESCE(seen_by, ?) WHERE student_id = ? AND day = ? AND leg = ?"
-          ).run(now, user.id, item.studentId, day, item.leg);
+            "UPDATE notices SET seen_at = COALESCE(seen_at, ?), seen_by = COALESCE(seen_by, ?) WHERE student_id = ? AND day = ? AND leg = ? AND created_at = ?"
+          ).run(now, user.id, item.studentId, day, item.leg, existing.created_at);
         }
 
         hub.broadcast("state_changed", { reason: "seen", day });
+        return sendJson(res, 200, scopedState(user, day));
+      }
+
+      const riderStatusMatch = path.match(/^\/api\/trips\/([^/]+)\/rider-status$/);
+      if (riderStatusMatch && method === "POST") {
+        const user = getSessionUser(db, req);
+        if (!user) return sendJson(res, 401, { error: "Not authenticated" });
+        const vanId = riderStatusMatch[1];
+        const van = db.prepare("SELECT * FROM vans WHERE id = ?").get(vanId);
+        if (!van || user.role !== "driver" || van.driver_id !== user.id || van.school_id !== user.school_id) {
+          return sendJson(res, 403, { error: "Only the assigned driver can record rider status" });
+        }
+        if (!/^application\/json(?:\s*;|$)/i.test(req.headers["content-type"] || "")) {
+          return sendJson(res, 415, { error: "Expected JSON" });
+        }
+        let body;
+        try { body = await readJsonBody(req); } catch {
+          return sendJson(res, 400, { error: "Invalid rider status request" });
+        }
+        const { studentId, day, leg, status } = body || {};
+        const allowedStatuses = leg === "pickup" ? ["picked_up", "not_picked_up"] : ["dropped_off"];
+        if (
+          typeof studentId !== "string" ||
+          !studentId ||
+          !["pickup", "dropoff"].includes(leg) ||
+          !allowedStatuses.includes(status)
+        ) {
+          return sendJson(res, 400, { error: "Invalid student, leg or status" });
+        }
+        if (day !== localDay()) return sendJson(res, 409, { error: "Refresh to today's trip first" });
+        if (getSessionUser(db, req)?.id !== user.id) {
+          return sendJson(res, 401, { error: "Not authenticated" });
+        }
+        const student = db.prepare("SELECT id FROM students WHERE id = ? AND van_id = ?").get(studentId, vanId);
+        if (!student) return sendJson(res, 404, { error: "Student is not assigned to this van" });
+
+        const trip = db.prepare("SELECT phase FROM trips WHERE van_id = ? AND day = ? AND leg = ?").get(vanId, day, leg);
+        if (trip?.phase !== "active") {
+          return sendJson(res, 409, { error: "Rider status can only be recorded during the active trip" });
+        }
+        const existing = db.prepare(
+          "SELECT 1 FROM rider_trip_statuses WHERE van_id = ? AND day = ? AND leg = ? AND student_id = ?"
+        ).get(vanId, day, leg, studentId);
+        if (existing) return sendJson(res, 200, scopedState(user, day));
+        const skipped = db.prepare("SELECT 1 FROM notices WHERE student_id = ? AND day = ? AND leg = ?")
+          .get(studentId, day, leg);
+        if (skipped) return sendJson(res, 409, { error: "This rider has a skip notice for this trip" });
+
+        db.prepare(
+          "INSERT INTO rider_trip_statuses (van_id, day, leg, student_id, status, recorded_at, recorded_by) VALUES (?, ?, ?, ?, ?, ?, ?)"
+        ).run(vanId, day, leg, studentId, status, Date.now(), user.id);
+        hub.broadcast("state_changed", {}, van);
+        return sendJson(res, 200, scopedState(user, day));
+      }
+
+      const undoStartMatch = path.match(/^\/api\/trips\/([^/]+)\/undo-start$/);
+      if (undoStartMatch && method === "POST") {
+        const user = getSessionUser(db, req);
+        if (!user) return sendJson(res, 401, { error: "Not authenticated" });
+        const vanId = undoStartMatch[1];
+        const van = db.prepare("SELECT * FROM vans WHERE id = ?").get(vanId);
+        if (!van || user.role !== "driver" || van.driver_id !== user.id || van.school_id !== user.school_id) {
+          return sendJson(res, 403, { error: "Only the assigned driver can undo trip start" });
+        }
+        const body = await readJsonBody(req);
+        const leg = body.leg;
+        if (leg !== "pickup" && leg !== "dropoff") {
+          return sendJson(res, 400, { error: "Invalid leg" });
+        }
+        const day = localDay();
+        const current = db.prepare("SELECT phase FROM trips WHERE van_id = ? AND day = ? AND leg = ?").get(vanId, day, leg);
+        if (current?.phase !== "active") {
+          return sendJson(res, 409, { error: "Trip is not currently active" });
+        }
+        const hasArrival = db.prepare("SELECT 1 FROM stop_arrivals WHERE van_id = ? AND day = ? AND leg = ?").get(vanId, day, leg);
+        const hasStatus = db.prepare("SELECT 1 FROM rider_trip_statuses WHERE van_id = ? AND day = ? AND leg = ?").get(vanId, day, leg);
+        if (hasArrival || hasStatus) {
+          return sendJson(res, 409, {
+            error: "Cannot undo start after a stop arrival or rider update has been recorded."
+          });
+        }
+        db.prepare(
+          "UPDATE trips SET phase = 'idle', tick = 0, updated_at = NULL, school_arrived_at = NULL WHERE van_id = ? AND day = ? AND leg = ?"
+        ).run(vanId, day, leg);
+        fixes.delete(keyFor(vanId, day, leg));
+        hub.broadcast("state_changed", { reason: "undo_start", vanId, leg }, van);
+        return sendJson(res, 200, scopedState(user, day));
+      }
+
+      const arriveStopMatch = path.match(/^\/api\/trips\/([^/]+)\/arrive-stop$/);
+      if (arriveStopMatch && method === "POST") {
+        const user = getSessionUser(db, req);
+        if (!user) return sendJson(res, 401, { error: "Not authenticated" });
+        const vanId = arriveStopMatch[1];
+        const van = db.prepare("SELECT * FROM vans WHERE id = ?").get(vanId);
+        if (!van || user.role !== "driver" || van.driver_id !== user.id || van.school_id !== user.school_id) {
+          return sendJson(res, 403, { error: "Only the assigned driver can record stop arrival" });
+        }
+        const body = await readJsonBody(req);
+        const { leg, stopId } = body || {};
+        if (!["pickup", "dropoff"].includes(leg) || !stopId) {
+          return sendJson(res, 400, { error: "Invalid stop or leg" });
+        }
+        const day = localDay();
+        const tripRow = db.prepare("SELECT phase FROM trips WHERE van_id = ? AND day = ? AND leg = ?").get(vanId, day, leg);
+        if (tripRow?.phase !== "active") {
+          return sendJson(res, 409, { error: "Trip is not active" });
+        }
+        const stopRow = db.prepare("SELECT id FROM stops WHERE id = ? AND van_id = ?").get(stopId, vanId);
+        if (!stopRow) return sendJson(res, 404, { error: "Stop not assigned to this van" });
+
+        db.prepare(
+          "INSERT OR IGNORE INTO stop_arrivals (van_id, day, leg, stop_id, arrived_at, arrived_by) VALUES (?, ?, ?, ?, ?, ?)"
+        ).run(vanId, day, leg, stopId, Date.now(), user.id);
+        hub.broadcast("state_changed", { reason: "arrive_stop", vanId, leg, stopId }, van);
+        return sendJson(res, 200, scopedState(user, day));
+      }
+
+      const arriveSchoolMatch = path.match(/^\/api\/trips\/([^/]+)\/arrive-school$/);
+      if (arriveSchoolMatch && method === "POST") {
+        const user = getSessionUser(db, req);
+        if (!user) return sendJson(res, 401, { error: "Not authenticated" });
+        const vanId = arriveSchoolMatch[1];
+        const van = db.prepare("SELECT * FROM vans WHERE id = ?").get(vanId);
+        if (!van || user.role !== "driver" || van.driver_id !== user.id || van.school_id !== user.school_id) {
+          return sendJson(res, 403, { error: "Only the assigned driver can confirm school arrival" });
+        }
+        const day = localDay();
+        const tripRow = db.prepare("SELECT phase, school_arrived_at FROM trips WHERE van_id = ? AND day = ? AND leg = 'pickup'").get(vanId, day);
+        if (tripRow?.phase !== "active") {
+          return sendJson(res, 409, { error: "Morning pickup trip must be active" });
+        }
+        if (tripRow.school_arrived_at != null) {
+          return sendJson(res, 200, scopedState(user, day));
+        }
+
+        const scheduledStops = getRouteStopsForVan(db, vanId, day, "pickup");
+        const scheduledRiders = scheduledStops.flatMap((s) => s.riders);
+        const resolvedRows = db
+          .prepare("SELECT student_id FROM rider_trip_statuses WHERE van_id = ? AND day = ? AND leg = 'pickup'")
+          .all(vanId, day);
+        const resolvedIds = new Set(resolvedRows.map((r) => r.student_id));
+        const unresolvedCount = scheduledRiders.filter((id) => !resolvedIds.has(id)).length;
+        if (unresolvedCount > 0) {
+          return sendJson(res, 409, {
+            error: `Review ${unresolvedCount} unresolved rider(s) before confirming arrival at school.`,
+            unresolvedCount
+          });
+        }
+
+        db.prepare(
+          "UPDATE trips SET school_arrived_at = COALESCE(school_arrived_at, ?) WHERE van_id = ? AND day = ? AND leg = 'pickup'"
+        ).run(Date.now(), vanId, day);
+        hub.broadcast("state_changed", { reason: "arrive_school", vanId, leg: "pickup" }, van);
         return sendJson(res, 200, scopedState(user, day));
       }
 
@@ -759,7 +987,9 @@ export function createApp({
         if (user.role !== "admin") return sendJson(res, 403, { error: "Admin only" });
         const day = localDay();
         db.prepare("DELETE FROM notices WHERE day = ? AND student_id IN (SELECT s.id FROM students s JOIN vans v ON s.van_id = v.id WHERE v.school_id = ?)").run(day, user.school_id);
-        db.prepare("UPDATE trips SET phase = 'idle', tick = 0, updated_at = NULL WHERE day = ? AND van_id IN (SELECT id FROM vans WHERE school_id = ?)").run(day, user.school_id);
+        db.prepare("DELETE FROM rider_trip_statuses WHERE day = ? AND van_id IN (SELECT id FROM vans WHERE school_id = ?)").run(day, user.school_id);
+        db.prepare("DELETE FROM stop_arrivals WHERE day = ? AND van_id IN (SELECT id FROM vans WHERE school_id = ?)").run(day, user.school_id);
+        db.prepare("UPDATE trips SET phase = 'idle', tick = 0, updated_at = NULL, school_arrived_at = NULL WHERE day = ? AND van_id IN (SELECT id FROM vans WHERE school_id = ?)").run(day, user.school_id);
         const vans = db.prepare("SELECT id FROM vans WHERE school_id = ?").all(user.school_id);
         for (const { id } of vans) for (const leg of ["pickup", "dropoff"]) fixes.delete(keyFor(id, day, leg));
         hub.broadcast("state_changed", { reason: "reset" });

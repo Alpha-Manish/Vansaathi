@@ -1,14 +1,13 @@
 import React from "react";
+import { usePrefs } from "../hooks/usePreferences.js";
 import { Icon } from "./Icon.jsx";
 
-const TRIPS = { pickup: "Morning pickup", dropoff: "Afternoon drop-off" };
-
-export function formatShortDay(dayStr, todayStr) {
+export function formatShortDay(dayStr, todayStr, intlLocale) {
   if (!dayStr) return "";
   if (dayStr === todayStr) return "Today";
   const [y, m, d] = dayStr.split("-").map(Number);
   const dt = new Date(y, m - 1, d);
-  return new Intl.DateTimeFormat(undefined, {
+  return new Intl.DateTimeFormat(intlLocale, {
     weekday: "short",
     month: "short",
     day: "numeric"
@@ -26,6 +25,7 @@ export function TripToolbar({
   state,
   onSelectDay
 }) {
+  const { t, intlLocale } = usePrefs();
   const days = state.upcomingSchoolDays || [];
   const showCurrentInBar =
     state.day && !days.some((d) => d.day === state.day)
@@ -36,7 +36,7 @@ export function TripToolbar({
     <div className="toolbar-stack">
       <div className="toolbar">
         <div className="trips" role="group" aria-label="Trip">
-          {Object.entries(TRIPS).map(([id, name]) => {
+          {["pickup", "dropoff"].map((id) => {
             const phase = tripsState?.[id]?.phase;
             return (
               <button
@@ -46,7 +46,7 @@ export function TripToolbar({
                 onClick={() => setLeg(id)}
               >
                 <Icon name={id === "pickup" ? "sun" : "route"} size={16} />
-                <span>{name}</span>
+                <span>{t(id)}</span>
                 {phase === "active" && <span className="tab-dot live" title="Active trip" />}
                 {phase === "ended" && <span className="tab-dot ended" title="Completed" />}
               </button>
@@ -56,7 +56,7 @@ export function TripToolbar({
 
         {role === "parent" && students.length > 0 && (
           <div className="family-switcher" role="group" aria-label="Your students">
-            <span className="family-label">Student</span>
+            <span className="family-label">{t("student")}</span>
             <div className="student-pills">
               {students.map((s) => (
                 <button
@@ -82,7 +82,7 @@ export function TripToolbar({
 
       {showCurrentInBar.length > 0 && (
         <div className="calendar-strip" role="group" aria-label="School calendar schedule">
-          <span className="family-label">Schedule</span>
+          <span className="family-label">{t("schedule")}</span>
           <div className="day-pills">
             {showCurrentInBar.map((d) => (
               <button
@@ -92,7 +92,9 @@ export function TripToolbar({
                 aria-pressed={state.day === d.day}
                 onClick={() => onSelectDay(d.day)}
               >
-                <span>{formatShortDay(d.day, state.today)}</span>
+                <span>
+                  {d.day === state.today ? t("today") : formatShortDay(d.day, state.today, intlLocale)}
+                </span>
               </button>
             ))}
           </div>

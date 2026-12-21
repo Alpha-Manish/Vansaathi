@@ -99,7 +99,34 @@ export function createDatabase(dbPath = ":memory:") {
       phase TEXT NOT NULL DEFAULT 'idle' CHECK(phase IN ('idle', 'active', 'ended')),
       tick INTEGER NOT NULL DEFAULT 0,
       updated_at INTEGER,
+      school_arrived_at INTEGER,
       PRIMARY KEY (van_id, day, leg)
+    );
+
+    CREATE TABLE IF NOT EXISTS stop_arrivals (
+      van_id TEXT NOT NULL,
+      day TEXT NOT NULL,
+      leg TEXT NOT NULL CHECK(leg IN ('pickup', 'dropoff')),
+      stop_id TEXT NOT NULL REFERENCES stops(id),
+      arrived_at INTEGER NOT NULL,
+      arrived_by TEXT NOT NULL REFERENCES users(id),
+      PRIMARY KEY (van_id, day, leg, stop_id),
+      FOREIGN KEY (van_id, day, leg) REFERENCES trips(van_id, day, leg)
+    );
+
+    CREATE TABLE IF NOT EXISTS rider_trip_statuses (
+      van_id TEXT NOT NULL,
+      day TEXT NOT NULL,
+      leg TEXT NOT NULL CHECK(leg IN ('pickup', 'dropoff')),
+      student_id TEXT NOT NULL REFERENCES students(id),
+      status TEXT NOT NULL CHECK(
+        (leg = 'pickup' AND status IN ('picked_up', 'not_picked_up')) OR
+        (leg = 'dropoff' AND status = 'dropped_off')
+      ),
+      recorded_at INTEGER NOT NULL,
+      recorded_by TEXT NOT NULL REFERENCES users(id),
+      PRIMARY KEY (van_id, day, leg, student_id),
+      FOREIGN KEY (van_id, day, leg) REFERENCES trips(van_id, day, leg)
     );
 
     CREATE TABLE IF NOT EXISTS pickup_suggestions (
@@ -135,6 +162,35 @@ export function createDatabase(dbPath = ":memory:") {
       PRIMARY KEY (school_id, day)
     );
   `);
+
+  // Safe migrations for existing SQLite databases
+  try {
+    db.exec("ALTER TABLE trips ADD COLUMN school_arrived_at INTEGER;");
+  } catch {}
+  const rtsSql = db
+    .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'rider_trip_statuses'")
+    .get()?.sql || "";
+  if (rtsSql && !rtsSql.includes("not_picked_up")) {
+    db.exec(`
+      CREATE TABLE rider_trip_statuses_new (
+        van_id TEXT NOT NULL,
+        day TEXT NOT NULL,
+        leg TEXT NOT NULL CHECK(leg IN ('pickup', 'dropoff')),
+        student_id TEXT NOT NULL REFERENCES students(id),
+        status TEXT NOT NULL CHECK(
+          (leg = 'pickup' AND status IN ('picked_up', 'not_picked_up')) OR
+          (leg = 'dropoff' AND status = 'dropped_off')
+        ),
+        recorded_at INTEGER NOT NULL,
+        recorded_by TEXT NOT NULL REFERENCES users(id),
+        PRIMARY KEY (van_id, day, leg, student_id),
+        FOREIGN KEY (van_id, day, leg) REFERENCES trips(van_id, day, leg)
+      );
+      INSERT INTO rider_trip_statuses_new SELECT * FROM rider_trip_statuses;
+      DROP TABLE rider_trip_statuses;
+      ALTER TABLE rider_trip_statuses_new RENAME TO rider_trip_statuses;
+    `);
+  }
 
   seedIfEmpty(db);
   return db;
