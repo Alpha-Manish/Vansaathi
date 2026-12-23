@@ -9,6 +9,7 @@ import { Icon } from "./components/Icon.jsx";
 import { RouteMap } from "./components/RouteMap.jsx";
 import { LoginView } from "./components/LoginView.jsx";
 import { SettingsPanel } from "./components/SettingsPanel.jsx";
+import { NotificationCenter } from "./components/NotificationCenter.jsx";
 import { ResetModal, Toast } from "./components/FeedbackUI.jsx";
 
 const ParentView = lazy(() =>
@@ -33,9 +34,28 @@ export function App() {
   const [toast, setToast] = useState("");
   const [resetOpen, setResetOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifications, setNotifications] = useState([]);
+  const [notifUnread, setNotifUnread] = useState(0);
   const [pickMode, setPickMode] = useState(false);
   const [pickedPoint, setPickedPoint] = useState(null);
   const settingsBtnRef = useRef(null);
+  const notifBtnRef = useRef(null);
+
+  useEffect(() => {
+    if (!user) {
+      setNotifications([]);
+      setNotifUnread(0);
+      return;
+    }
+    api
+      .notifications()
+      .then((res) => {
+        setNotifications(res.notifications || []);
+        setNotifUnread(res.unreadCount || 0);
+      })
+      .catch(() => {});
+  }, [user, state]);
 
   useEffect(() => {
     if (!toast) return;
@@ -118,6 +138,8 @@ export function App() {
   const map = (
     <RouteMap
       trip={current}
+      leg={leg}
+      riderStatuses={state.riderStatuses}
       gpsMode={state.gpsMode}
       key={`${activeVanId}:${leg}`}
       points={points}
@@ -151,9 +173,12 @@ export function App() {
         user={user}
         activeTripLabel={activeLeg ? t(activeLeg) : ""}
         unreadCount={unreadCount}
+        notifUnreadCount={notifUnread}
         onLogout={logout}
         onOpenSettings={() => setSettingsOpen(true)}
         settingsBtnRef={settingsBtnRef}
+        onOpenNotifications={() => setNotifOpen(true)}
+        notifBtnRef={notifBtnRef}
       />
 
       <main className="shell">
@@ -217,6 +242,7 @@ export function App() {
             )}
             {user.role === "driver" && activeVanId && (
               <>
+                {map}
                 <DriverView
                   vanId={activeVanId}
                   trip={leg}
@@ -225,11 +251,11 @@ export function App() {
                   onSelectDay={(day) => selectDay(day).catch((e) => setToast(e.message))}
                   onNotify={setToast}
                 />
-                {map}
               </>
             )}
             {user.role === "admin" && (
               <>
+                {map}
                 <AdminView
                   state={state}
                   selectedVanId={activeVanId}
@@ -244,7 +270,6 @@ export function App() {
                   clearPickedPoint={() => setPickedPoint(null)}
                   onNotify={setToast}
                 />
-                {map}
               </>
             )}
           </Suspense>
@@ -274,6 +299,31 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         onLogout={logout}
         returnFocusRef={settingsBtnRef}
+      />
+      <NotificationCenter
+        open={notifOpen}
+        notifications={notifications}
+        unreadCount={notifUnread}
+        onClose={() => setNotifOpen(false)}
+        returnFocusRef={notifBtnRef}
+        onMarkRead={async (id) => {
+          const res = await api.markNotificationRead(id).catch(() => null);
+          if (res) {
+            setNotifications((prev) =>
+              prev.map((n) => (n.id === id ? { ...n, readAt: n.readAt ?? Date.now() } : n))
+            );
+            setNotifUnread(res.unreadCount ?? 0);
+          }
+        }}
+        onMarkAllRead={async () => {
+          const res = await api.markAllNotificationsRead().catch(() => null);
+          if (res) {
+            setNotifications((prev) =>
+              prev.map((n) => ({ ...n, readAt: n.readAt ?? Date.now() }))
+            );
+            setNotifUnread(0);
+          }
+        }}
       />
     </PrefsContext.Provider>
   );

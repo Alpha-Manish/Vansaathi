@@ -8,13 +8,20 @@ export function localDay(date = new Date()) {
   return [date.getFullYear(), date.getMonth() + 1, date.getDate()].join("-");
 }
 
-export function computeRouteStops(vanStops, vanStudents, notices, trip) {
+export function computeRouteStops(vanStops, vanStudents, notices, trip, riderStatuses = null) {
   const ordered = trip === "pickup" ? vanStops : [...vanStops].reverse();
   return ordered
     .map((stop) => ({
       ...stop,
       riders: vanStudents
-        .filter((s) => (s.stop_id || s.stop) === stop.id && !notices[s.id]?.[trip])
+        .filter((s) => {
+          if ((s.stop_id || s.stop) !== stop.id) return false;
+          const st = riderStatuses?.[s.id]?.[trip]?.status;
+          if (trip === "dropoff" && (st === "boarded" || st === "unable_to_drop_off")) {
+            return true;
+          }
+          return !notices[s.id]?.[trip];
+        })
         .map((s) => s.id)
     }))
     .filter((stop) => stop.riders.length > 0);

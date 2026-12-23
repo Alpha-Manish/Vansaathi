@@ -34,51 +34,53 @@ export function TripToolbar({
 
   return (
     <div className="toolbar-stack">
-      <div className="toolbar">
-        <div className="trips" role="group" aria-label="Trip">
-          {["pickup", "dropoff"].map((id) => {
-            const phase = tripsState?.[id]?.phase;
-            return (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={leg === id}
-                onClick={() => setLeg(id)}
-              >
-                <Icon name={id === "pickup" ? "sun" : "route"} size={16} />
-                <span>{t(id)}</span>
-                {phase === "active" && <span className="tab-dot live" title="Active trip" />}
-                {phase === "ended" && <span className="tab-dot ended" title="Completed" />}
-              </button>
-            );
-          })}
-        </div>
-
-        {role === "parent" && students.length > 0 && (
-          <div className="family-switcher" role="group" aria-label="Your students">
-            <span className="family-label">{t("student")}</span>
-            <div className="student-pills">
-              {students.map((s) => (
+      {role !== "admin" && (
+        <div className="toolbar">
+          <div className="trips" role="group" aria-label="Trip">
+            {["pickup", "dropoff"].map((id) => {
+              const phase = tripsState?.[id]?.phase;
+              return (
                 <button
-                  key={s.id}
+                  key={id}
                   type="button"
-                  className={`student-pill ${studentId === s.id ? "active" : ""}`}
-                  aria-pressed={studentId === s.id}
-                  onClick={() => setStudentId(s.id)}
+                  aria-pressed={leg === id}
+                  onClick={() => setLeg(id)}
                 >
-                  <span className="mini-avatar">
-                    {s.name
-                      .split(" ")
-                      .map((p) => p[0])
-                      .join("")}
-                  </span>
-                  <span className="student-first">{s.name.split(" ")[0]}</span>
+                  <Icon name={id === "pickup" ? "sun" : "route"} size={16} />
+                  <span>{t(id)}</span>
+                  {phase === "active" && <span className="tab-dot live" title="Active trip" />}
+                  {phase === "ended" && <span className="tab-dot ended" title="Completed" />}
                 </button>
-              ))}
-            </div>
+              );
+            })}
           </div>
-        )}
-      </div>
+
+          {role === "parent" && students.length > 0 && (
+            <div className="family-switcher" role="group" aria-label="Your students">
+              <span className="family-label">{t("student")}</span>
+              <div className="student-pills">
+                {students.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className={`student-pill ${studentId === s.id ? "active" : ""}`}
+                    aria-pressed={studentId === s.id}
+                    onClick={() => setStudentId(s.id)}
+                  >
+                    <span className="mini-avatar">
+                      {s.name
+                        .split(" ")
+                        .map((p) => p[0])
+                        .join("")}
+                    </span>
+                    <span className="student-first">{s.name.split(" ")[0]}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {showCurrentInBar.length > 0 && (
         <div className="calendar-strip" role="group" aria-label="School calendar schedule">

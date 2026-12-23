@@ -13,6 +13,13 @@ export function DriverView({ vanId, trip, state, onStateUpdate, onSelectDay, onN
   const [busy, setBusy] = useState(false);
   const [confirmRider, setConfirmRider] = useState(null);
   const [confirmUndo, setConfirmUndo] = useState(false);
+  const [routePlanOpen, setRoutePlanOpen] = useState(false);
+  const [unableRider, setUnableRider] = useState(null);
+  const [unableReason, setUnableReason] = useState("");
+  const [notBoardedRider, setNotBoardedRider] = useState(null);
+  const [notBoardedReason, setNotBoardedReason] = useState("");
+  const [resolveRider, setResolveRider] = useState(null);
+  const [resolveReason, setResolveReason] = useState("");
   const outcomeLabel = trip === "pickup" ? t("pickedUp") : t("droppedOff");
   const confirmKey = `${vanId}:${state.day}:${trip}`;
   const vanTrips = state.trips[vanId] || {
@@ -24,7 +31,7 @@ export function DriverView({ vanId, trip, state, onStateUpdate, onSelectDay, onN
   const gps = useDriverGps(vanId, activeLeg, vanTrips[activeLeg]?.updated, state.gpsMode === "live");
   const vanStops = state.stops.filter((s) => s.van_id === vanId);
   const vanStudents = state.students.filter((s) => s.van_id === vanId);
-  const stops = computeRouteStops(vanStops, vanStudents, state.notices, trip);
+  const stops = computeRouteStops(vanStops, vanStudents, state.notices, trip, state.riderStatuses);
 
   const otherActive = Object.entries(vanTrips).some(
     ([leg, t]) => leg !== trip && t.phase === "active"
@@ -62,18 +69,50 @@ export function DriverView({ vanId, trip, state, onStateUpdate, onSelectDay, onN
     }
   }
 
-  async function recordRiderStatus(student, status) {
+  async function recordRiderStatus(student, status, reason = "") {
     const targetStatus = status || (trip === "pickup" ? "picked_up" : "dropped_off");
     setBusy(true);
     try {
-      const next = await api.recordRiderStatus(vanId, student.id, state.day, trip, targetStatus);
+      const next = await api.recordRiderStatus(vanId, student.id, state.day, trip, targetStatus, reason);
       onStateUpdate(next);
       setConfirmRider(null);
+      if (targetStatus === "unable_to_drop_off") {
+        setUnableRider(null);
+        setUnableReason("");
+      }
+      if (targetStatus === "not_boarded") {
+        setNotBoardedRider(null);
+        setNotBoardedReason("");
+      }
       const label =
-        targetStatus === "not_picked_up" ? t("notPickedUp") : outcomeLabel;
+        targetStatus === "not_picked_up"
+          ? t("notPickedUp")
+          : targetStatus === "boarded"
+          ? t("boarded")
+          : targetStatus === "not_boarded"
+          ? t("notBoarded")
+          : targetStatus === "unable_to_drop_off"
+          ? t("unableToDropOff")
+          : outcomeLabel;
       onNotify?.(`${label}: ${student.name}.`);
     } catch (err) {
       onNotify?.(err.message || "Could not record rider status.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResolveException(student) {
+    if (!resolveReason.trim()) return;
+    setBusy(true);
+    try {
+      const next = await api.resolveException(vanId, student.id, state.day, resolveReason.trim());
+      onStateUpdate(next);
+      setResolveRider(null);
+      setResolveReason("");
+      onNotify?.(`${t("droppedOff")}: ${student.name}.`);
+    } catch (err) {
+      onNotify?.(err.message || "Could not resolve drop-off exception.");
     } finally {
       setBusy(false);
     }
@@ -141,9 +180,9 @@ export function DriverView({ vanId, trip, state, onStateUpdate, onSelectDay, onN
   const currentSegment = state.gpsMode === "simulated" && current.phase === "active" ? Math.floor(current.tick / 9) : -1;
 
   return (
-    <div className="stack">
+    <div className="stack driver-grid">
       {(isHoliday || current.phase === "ended") && state.nextSchoolDay && (
-        <section className="panel side-panel next-schedule-banner">
+        <section className="panel side-panel next-schedule-banner admin-full">
           <div>
             <p className="eyebrow">
               {isHoliday ? `NO SCHOOL · ${state.dayStatus.label}` : "TRIP COMPLETE"}
@@ -385,18 +424,29 @@ export function DriverView({ vanId, trip, state, onStateUpdate, onSelectDay, onN
         )}
       </section>
 
-      <section className="panel side-panel" aria-label="Suggested route">
-        <div className="list-head">
+      <section className="panel side-panel admin-full" aria-label="Suggested route">
+        <button
+          type="button"
+          className="accordion-toggle"
+          aria-expanded={routePlanOpen}
+          onClick={() => setRoutePlanOpen((v) => !v)}
+        >
           <div>
             <p className="eyebrow">ROUTE PLAN</p>
-            <h2>Suggested stops</h2>
+            <h2>
+              Suggested stops{" "}
+              <span className="mini-badge">
+                {stops.length} {stops.length === 1 ? "stop" : "stops"}
+              </span>
+            </h2>
           </div>
-          <span className="pill">
-            {stops.length} {stops.length === 1 ? "stop" : "stops"}
+          <span className="accordion-chevron" aria-hidden="true">
+            {routePlanOpen ? "▾" : "▸"}
           </span>
-        </div>
+        </button>
 
-        {stops.length > 0 ? (
+        {routePlanOpen && (
+          stops.length > 0 ? (
           <ol className="stops">
             {stops.map((s, idx) => {
               const stepIdx = trip === "pickup" ? idx : idx + 1;
@@ -448,21 +498,220 @@ export function DriverView({ vanId, trip, state, onStateUpdate, onSelectDay, onN
                         isToday &&
                         current.phase === "active" &&
                         (trip === "dropoff" || Boolean(arrivedAt));
+                      const isFinal =
+                        result &&
+                        result.status !== "boarded" &&
+                        result.status !== "unable_to_drop_off";
                       return (
                         <div className="rider-status-row" key={id}>
                           <span className="rider-chip">{student.name}</span>
-                          {result ? (
+                          {isFinal ? (
                             <span
                               className={`mini-badge ${
-                                result.status === "not_picked_up" ? "warn" : "live"
+                                result.status === "not_picked_up" ||
+                                result.status === "not_boarded"
+                                  ? "warn"
+                                  : "live"
                               }`}
                             >
                               {result.status === "not_picked_up"
                                 ? t("notPickedUp")
+                                : result.status === "not_boarded"
+                                ? `${t("notBoarded")}${result.reason ? `: ${result.reason}` : ""}`
                                 : result.status === "dropped_off"
                                 ? t("droppedOff")
                                 : t("pickedUp")}
                             </span>
+                          ) : trip === "dropoff" && result?.status === "unable_to_drop_off" ? (
+                            <>
+                              <span className="mini-badge warn">
+                                {t("unableToDropOff")}{result.reason ? `: ${result.reason}` : ""}
+                              </span>
+                              {isToday && (
+                                resolveRider === key ? (
+                                  <div className="unable-form">
+                                    <input
+                                      type="text"
+                                      maxLength={160}
+                                      value={resolveReason}
+                                      onChange={(e) => setResolveReason(e.target.value)}
+                                      placeholder={t("safeHandoverPlaceholder")}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="secondary"
+                                      disabled={busy || !resolveReason.trim()}
+                                      onClick={() => handleResolveException(student)}
+                                    >
+                                      {t("saveReason")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-ghost"
+                                      disabled={busy}
+                                      onClick={() => {
+                                        setResolveRider(null);
+                                        setResolveReason("");
+                                      }}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="secondary"
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setResolveRider(key);
+                                      setResolveReason("");
+                                    }}
+                                  >
+                                    {t("resolveSafeHandover")}
+                                  </button>
+                                )
+                              )}
+                            </>
+                          ) : trip === "dropoff" ? (
+                            isToday && current.phase === "active" && (
+                              !result ? (
+                                notBoardedRider === key ? (
+                                  <div className="unable-form">
+                                    <input
+                                      type="text"
+                                      maxLength={160}
+                                      value={notBoardedReason}
+                                      onChange={(e) => setNotBoardedReason(e.target.value)}
+                                      placeholder={t("notBoardedReasonPlaceholder")}
+                                    />
+                                    <button
+                                      type="button"
+                                      className="secondary"
+                                      disabled={busy || !notBoardedReason.trim()}
+                                      onClick={() =>
+                                        recordRiderStatus(student, "not_boarded", notBoardedReason.trim())
+                                      }
+                                    >
+                                      {t("saveReason")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-ghost"
+                                      disabled={busy}
+                                      onClick={() => {
+                                        setNotBoardedRider(null);
+                                        setNotBoardedReason("");
+                                      }}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="secondary"
+                                      disabled={busy}
+                                      onClick={() => recordRiderStatus(student, "boarded")}
+                                    >
+                                      {t("confirmBoarding")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-ghost"
+                                      disabled={busy}
+                                      onClick={() => {
+                                        setNotBoardedRider(key);
+                                        setNotBoardedReason("");
+                                      }}
+                                    >
+                                      {t("notBoarded")}
+                                    </button>
+                                  </>
+                                )
+                              ) : (
+                                <>
+                                  <span className="mini-badge">{t("boarded")}</span>
+                                  {arrivedAt && (
+                                    unableRider === key ? (
+                                      <div className="unable-form">
+                                        <input
+                                          type="text"
+                                          maxLength={160}
+                                          value={unableReason}
+                                          onChange={(e) => setUnableReason(e.target.value)}
+                                          placeholder={t("dropoffReasonPlaceholder")}
+                                        />
+                                        <button
+                                          type="button"
+                                          className="secondary"
+                                          disabled={busy || !unableReason.trim()}
+                                          onClick={() =>
+                                            recordRiderStatus(student, "unable_to_drop_off", unableReason.trim())
+                                          }
+                                        >
+                                          {t("saveReason")}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="btn-ghost"
+                                          disabled={busy}
+                                          onClick={() => {
+                                            setUnableRider(null);
+                                            setUnableReason("");
+                                          }}
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    ) : confirmRider === key ? (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="secondary"
+                                          disabled={busy}
+                                          aria-label={`Confirm dropped off: ${student.name}`}
+                                          onClick={() => recordRiderStatus(student, "dropped_off")}
+                                        >
+                                          Confirm
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="btn-ghost"
+                                          disabled={busy}
+                                          onClick={() => setConfirmRider(null)}
+                                        >
+                                          Cancel
+                                        </button>
+                                      </>
+                                    ) : (
+                                      <>
+                                        <button
+                                          type="button"
+                                          className="secondary"
+                                          disabled={busy}
+                                          onClick={() => setConfirmRider(key)}
+                                        >
+                                          {t("droppedOff")}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="btn-ghost"
+                                          disabled={busy}
+                                          onClick={() => {
+                                            setUnableRider(key);
+                                            setConfirmRider(null);
+                                            setUnableReason("");
+                                          }}
+                                        >
+                                          {t("unableToDropOff")}
+                                        </button>
+                                      </>
+                                    )
+                                  )}
+                                </>
+                              )
+                            )
                           ) : showActions ? (
                             confirmRider === key ? (
                               <>
@@ -471,12 +720,7 @@ export function DriverView({ vanId, trip, state, onStateUpdate, onSelectDay, onN
                                   className="secondary"
                                   disabled={busy}
                                   aria-label={`Confirm ${outcomeLabel.toLowerCase()}: ${student.name}`}
-                                  onClick={() =>
-                                    recordRiderStatus(
-                                      student,
-                                      trip === "pickup" ? "picked_up" : "dropped_off"
-                                    )
-                                  }
+                                  onClick={() => recordRiderStatus(student, "picked_up")}
                                 >
                                   Confirm
                                 </button>
@@ -527,6 +771,7 @@ export function DriverView({ vanId, trip, state, onStateUpdate, onSelectDay, onN
             <Icon name="route" size={20} />
             <p>Everyone has skipped this trip.</p>
           </div>
+        )
         )}
       </section>
 

@@ -180,6 +180,8 @@ test("rider outcomes stay private, trip-specific, and idempotent", async () => {
     assert.equal((await post(driver, route + "/end", { leg: "pickup" })).status, 200);
     assert.equal((await write(driver)).status, 409);
     assert.equal((await post(driver, route + "/start", { leg: "dropoff" })).status, 200);
+    assert.equal((await write(driver, { leg: "dropoff", status: "boarded" })).status, 200);
+    assert.equal((await post(driver, route + "/arrive-stop", { leg: "dropoff", stopId: "cedar" })).status, 200);
     assert.equal((await write(driver, { leg: "dropoff", status: "dropped_off" })).status, 200);
     const both = (await read(parent)).riderStatuses.tara;
     assert.deepEqual(both.pickup, first);
@@ -670,6 +672,278 @@ test("morning pickup supports undo-start, stop arrival, individual outcomes, and
 
     const raoState = await (await fetch(`${baseUrl}/api/state`, { headers: { Cookie: parentRao.cookie } })).json();
     assert.equal(raoState.trips["vs-01"].pickup.schoolArrivedAt, null);
+  } finally {
+    await app.close();
+  }
+});
+
+
+test("afternoon drop-off enforces boarding, stop arrival, unable reason, unresolved end guard, idempotency, and scoped history", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const driver = await loginAs(baseUrl, "driver@vansaathi.demo");
+    const parentMehta = await loginAs(baseUrl, "mehta@vansaathi.demo"); // Tara & Kabir
+    const parentShah = await loginAs(baseUrl, "shah@vansaathi.demo");   // Arav
+    const parentRao = await loginAs(baseUrl, "rao@vansaathi.demo");     // Nina
+
+    const post = (who, route, body = {}) =>
+      fetch(baseUrl + route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: who.cookie },
+        body: JSON.stringify(body)
+      });
+
+    // Nina skips afternoon drop-off
+    await post(parentRao, "/api/notices", { studentId: "nina", skips: ["dropoff"], note: "Early pickup" });
+
+    // Start drop-off trip
+    const started = await post(driver, "/api/trips/vs-01/start", { leg: "dropoff" });
+    assert.equal(started.status, 200);
+    const today = (await started.json()).today;
+
+    // Cannot drop off without boarding first (409)
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "dropped_off" })).status,
+      409
+    );
+
+    // Confirm boarding for Tara, Arav, and Kabir (idempotent duplicate tap)
+    const b1 = await post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "boarded" });
+    assert.equal(b1.status, 200);
+    const tBoardedAt = (await b1.json()).riderStatuses.tara.dropoff.recordedAt;
+    const bDup = await post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "boarded" });
+    assert.equal(bDup.status, 200);
+    assert.equal((await bDup.json()).riderStatuses.tara.dropoff.recordedAt, tBoardedAt);
+
+    await post(driver, "/api/trips/vs-01/rider-status", { studentId: "arav", day: today, leg: "dropoff", status: "boarded" });
+    await post(driver, "/api/trips/vs-01/rider-status", { studentId: "kabir", day: today, leg: "dropoff", status: "boarded" });
+
+    // Cannot drop off before recording stop arrival (409)
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "dropped_off" })).status,
+      409
+    );
+
+    // Arrive at shared stop (cedar)
+    assert.equal((await post(driver, "/api/trips/vs-01/arrive-stop", { leg: "dropoff", stopId: "cedar" })).status, 200);
+
+    // Unable to drop off requires a reason (400)
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/rider-status", { studentId: "arav", day: today, leg: "dropoff", status: "unable_to_drop_off", reason: "  " })).status,
+      400
+    );
+
+    // Shared stop outcomes: Tara dropped_off, Arav unable_to_drop_off with reason
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "dropped_off" })).status,
+      200
+    );
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/rider-status", { studentId: "arav", day: today, leg: "dropoff", status: "unable_to_drop_off", reason: "No guardian at stop" })).status,
+      200
+    );
+
+    // Final outcome cannot be overwritten (409)
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/rider-status", { studentId: "arav", day: today, leg: "dropoff", status: "dropped_off" })).status,
+      409
+    );
+
+    // Ending trip is blocked while Kabir is unresolved and while Arav has an unresolved exception (409)
+    assert.equal((await post(driver, "/api/trips/vs-01/end", { leg: "dropoff" })).status, 409);
+
+    // Resolve Kabir at Park Junction -> still blocked because Arav is unable_to_drop_off (409)
+    await post(driver, "/api/trips/vs-01/arrive-stop", { leg: "dropoff", stopId: "park" });
+    await post(driver, "/api/trips/vs-01/rider-status", { studentId: "kabir", day: today, leg: "dropoff", status: "dropped_off" });
+    assert.equal((await post(driver, "/api/trips/vs-01/end", { leg: "dropoff" })).status, 409);
+
+    // Explicitly resolve Arav's exception with safe handover -> end trip succeeds
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/resolve-exception", { studentId: "arav", day: today, reason: "Parent collected at school office" })).status,
+      200
+    );
+    const ended = await post(driver, "/api/trips/vs-01/end", { leg: "dropoff" });
+    assert.equal(ended.status, 200);
+    assert.equal((await ended.json()).trips["vs-01"].dropoff.phase, "ended");
+
+    // History is saved and strictly family-scoped
+    const shahHist = await (await fetch(`${baseUrl}/api/history`, { headers: { Cookie: parentShah.cookie } })).json();
+    assert.equal(shahHist.outcomes.length, 1);
+    assert.equal(shahHist.outcomes[0].student_id, "arav");
+    assert.equal(shahHist.outcomes[0].status, "dropped_off");
+    assert.equal(shahHist.outcomes[0].reason, "Safe handover: Parent collected at school office");
+
+    const mehtaHist = await (await fetch(`${baseUrl}/api/history`, { headers: { Cookie: parentMehta.cookie } })).json();
+    assert.ok(mehtaHist.outcomes.every((o) => o.student_id === "tara" || o.student_id === "kabir"));
+  } finally {
+    await app.close();
+  }
+});
+
+test("Phase 1.1: late skip rejected after boarding, not_boarded resolves cleanly, exception alerts scoped, and concurrent requests safe", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const driver = await loginAs(baseUrl, "driver@vansaathi.demo");
+    const otherDriver = await loginAs(baseUrl, "driver2@vansaathi.demo");
+    const admin = await loginAs(baseUrl, "admin@vansaathi.demo");
+    const parentMehta = await loginAs(baseUrl, "mehta@vansaathi.demo"); // Tara & Kabir
+    const parentShah = await loginAs(baseUrl, "shah@vansaathi.demo");   // Arav
+    const parentRao = await loginAs(baseUrl, "rao@vansaathi.demo");     // Nina
+
+    const post = (who, route, body = {}) =>
+      fetch(baseUrl + route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: who.cookie },
+        body: JSON.stringify(body)
+      });
+    const read = async (who) => (await fetch(`${baseUrl}/api/state`, { headers: { Cookie: who.cookie } })).json();
+
+    const today = (await (await post(driver, "/api/trips/vs-01/start", { leg: "dropoff" })).json()).today;
+
+    // Concurrent boarding requests for Tara should both resolve cleanly without corruption
+    const [c1, c2] = await Promise.all([
+      post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "boarded" }),
+      post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "boarded" })
+    ]);
+    assert.equal(c1.status, 200);
+    assert.equal(c2.status, 200);
+
+    // Late skip after boarding is rejected (409)
+    assert.equal(
+      (await post(parentMehta, "/api/notices", { studentId: "tara", skips: ["dropoff"], note: "Too late" })).status,
+      409
+    );
+
+    // not_boarded requires a reason (400), then counts as resolved without false boarding
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/rider-status", { studentId: "nina", day: today, leg: "dropoff", status: "not_boarded", reason: "" })).status,
+      400
+    );
+    assert.equal(
+      (await post(driver, "/api/trips/vs-01/rider-status", { studentId: "nina", day: today, leg: "dropoff", status: "not_boarded", reason: "Absent at school" })).status,
+      200
+    );
+
+    // Board Kabir & Arav, mark Kabir dropped_off and Arav unable_to_drop_off
+    await post(driver, "/api/trips/vs-01/rider-status", { studentId: "arav", day: today, leg: "dropoff", status: "boarded" });
+    await post(driver, "/api/trips/vs-01/rider-status", { studentId: "kabir", day: today, leg: "dropoff", status: "boarded" });
+    await post(driver, "/api/trips/vs-01/arrive-stop", { leg: "dropoff", stopId: "cedar" });
+    await post(driver, "/api/trips/vs-01/arrive-stop", { leg: "dropoff", stopId: "park" });
+
+    // Concurrent conflicting resolution attempts on Tara: exactly one succeeds (200) and the other either matches or gets 409
+    const [t1, t2] = await Promise.all([
+      post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "dropped_off" }),
+      post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "unable_to_drop_off", reason: "Race test" })
+    ]);
+    assert.ok([t1.status, t2.status].includes(200));
+    const taraFinal = (await read(parentMehta)).riderStatuses.tara.dropoff.status;
+    if (taraFinal === "unable_to_drop_off") {
+      await post(admin, "/api/trips/vs-01/resolve-exception", { studentId: "tara", day: today, reason: "Resolved race" });
+    }
+
+    await post(driver, "/api/trips/vs-01/rider-status", { studentId: "kabir", day: today, leg: "dropoff", status: "dropped_off" });
+    await post(driver, "/api/trips/vs-01/rider-status", { studentId: "arav", day: today, leg: "dropoff", status: "unable_to_drop_off", reason: "Gate locked" });
+
+    // Exception is visible to owning family (Shah) and admin, NOT to unrelated family (Rao)
+    assert.equal((await read(parentShah)).exceptions.length, 1);
+    assert.equal((await read(admin)).exceptions.length, 1);
+    assert.equal((await read(parentRao)).exceptions.length, 0);
+
+    // Parent and unassigned driver cannot resolve exception (403)
+    assert.equal((await post(parentShah, "/api/trips/vs-01/resolve-exception", { studentId: "arav", day: today, reason: "Nope" })).status, 403);
+    assert.equal((await post(otherDriver, "/api/trips/vs-01/resolve-exception", { studentId: "arav", day: today, reason: "Nope" })).status, 403);
+
+    // Trip end blocked while Arav's exception is open (409)
+    assert.equal((await post(driver, "/api/trips/vs-01/end", { leg: "dropoff" })).status, 409);
+
+    // Admin resolves exception with safe handover -> trip ends cleanly (Nina not_boarded did not require false boarding)
+    assert.equal(
+      (await post(admin, "/api/trips/vs-01/resolve-exception", { studentId: "arav", day: today, reason: "Handed to guardian" })).status,
+      200
+    );
+    assert.equal((await read(admin)).exceptions.length, 0);
+    assert.equal((await post(driver, "/api/trips/vs-01/end", { leg: "dropoff" })).status, 200);
+  } finally {
+    await app.close();
+  }
+});
+
+
+test("notification center persists events per recipient, deduplicates, isolates access, and supports read/read-all", async () => {
+  const { app, baseUrl } = await startTestServer();
+  try {
+    const parentMehta = await loginAs(baseUrl, "mehta@vansaathi.demo"); // Tara & Kabir
+    const parentRao = await loginAs(baseUrl, "rao@vansaathi.demo");     // Nina
+    const driver = await loginAs(baseUrl, "driver@vansaathi.demo");
+    const admin = await loginAs(baseUrl, "admin@vansaathi.demo");
+
+    const post = (who, route, body = {}) =>
+      fetch(baseUrl + route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(who ? { Cookie: who.cookie } : {}) },
+        body: JSON.stringify(body)
+      });
+    const getNotifs = async (who) =>
+      (await fetch(`${baseUrl}/api/notifications`, { headers: { Cookie: who.cookie } })).json();
+
+    // Unauthenticated rejected (401)
+    assert.equal((await fetch(`${baseUrl}/api/notifications`)).status, 401);
+
+    // Skip created -> updated -> acknowledged -> cancelled
+    await post(parentRao, "/api/notices", { studentId: "nina", skips: ["pickup"], note: "v1" });
+    await post(parentRao, "/api/notices", { studentId: "nina", skips: ["pickup"], note: "v2" });
+    const dState = await (await fetch(`${baseUrl}/api/state`, { headers: { Cookie: driver.cookie } })).json();
+    const rev = dState.notices.nina.pickup.created;
+    await post(driver, "/api/notices/seen", { items: [{ studentId: "nina", leg: "pickup", createdAt: rev }] });
+    // Duplicate ack must not duplicate notification
+    await post(driver, "/api/notices/seen", { items: [{ studentId: "nina", leg: "pickup", createdAt: rev }] });
+
+    const raoNotifs = await getNotifs(parentRao);
+    assert.equal(raoNotifs.notifications.filter((n) => n.eventType === "skip_acknowledged").length, 1);
+
+    await post(parentRao, "/api/notices", { studentId: "nina", skips: [], note: "" });
+    const driverNotifs = await getNotifs(driver);
+    const driverTypes = driverNotifs.notifications.map((n) => n.eventType);
+    assert.ok(driverTypes.includes("skip_created"));
+    assert.ok(driverTypes.includes("skip_updated"));
+    assert.ok(driverTypes.includes("skip_cancelled"));
+
+    // Admin adds a student -> driver gets route_student_added
+    await post(admin, "/api/admin/students", { name: "Dev Joshi", vanId: "vs-01", stopId: "park" });
+    assert.ok((await getNotifs(driver)).notifications.some((n) => n.eventType === "route_student_added"));
+
+    // Unauthorized cross-user mark-as-read returns 404
+    const raoNotifId = raoNotifs.notifications[0].id;
+    assert.equal((await post(parentMehta, `/api/notifications/${raoNotifId}/read`)).status, 404);
+
+    // Trip started + afternoon drop-off exception notifies owning family & admin
+    const startRes = await post(driver, "/api/trips/vs-01/start", { leg: "dropoff" });
+    const today = (await startRes.json()).today;
+    await post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "boarded" });
+    await post(driver, "/api/trips/vs-01/arrive-stop", { leg: "dropoff", stopId: "cedar" });
+    await post(driver, "/api/trips/vs-01/rider-status", { studentId: "tara", day: today, leg: "dropoff", status: "unable_to_drop_off", reason: "No answer" });
+
+    const mehtaTypes = (await getNotifs(parentMehta)).notifications.map((n) => n.eventType);
+    assert.ok(mehtaTypes.includes("trip_started"));
+    assert.ok(mehtaTypes.includes("rider_boarded"));
+    assert.ok(mehtaTypes.includes("handover_unsuccessful"));
+
+    // Admin received exception alert
+    assert.ok((await getNotifs(admin)).notifications.some((n) => n.eventType === "admin_handover_exception"));
+
+    // Mark single as read -> unread count drops; mark-all-read -> 0
+    const before = await getNotifs(parentMehta);
+    assert.ok(before.unreadCount >= 3);
+    const readOne = await (await post(parentMehta, `/api/notifications/${before.notifications[0].id}/read`)).json();
+    assert.equal(readOne.unreadCount, before.unreadCount - 1);
+    const readAll = await (await post(parentMehta, "/api/notifications/read-all")).json();
+    assert.equal(readAll.unreadCount, 0);
+
+    // Persistence across fresh login
+    const relogin = await loginAs(baseUrl, "mehta@vansaathi.demo");
+    const afterRelogin = await getNotifs(relogin);
+    assert.equal(afterRelogin.unreadCount, 0);
+    assert.ok(afterRelogin.notifications.length >= 3);
   } finally {
     await app.close();
   }

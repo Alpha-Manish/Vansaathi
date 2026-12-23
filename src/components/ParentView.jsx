@@ -138,6 +138,12 @@ export function ParentView({ studentId, leg, state, onStateUpdate, onSelectDay, 
                 ? t("pickedUp")
                 : rideStatus.status === "not_picked_up"
                 ? t("notPickedUp")
+                : rideStatus.status === "boarded"
+                ? t("boardedAtSchool")
+                : rideStatus.status === "not_boarded"
+                ? `${t("notBoarded")}${rideStatus.reason ? ` (${rideStatus.reason})` : ""}`
+                : rideStatus.status === "unable_to_drop_off"
+                ? `${t("unableToDropOff")}${rideStatus.reason ? ` (${rideStatus.reason})` : ""}`
                 : t("droppedOff")}
               {" · "}
               <time dateTime={new Date(rideStatus.recordedAt).toISOString()}>
@@ -146,6 +152,15 @@ export function ParentView({ studentId, leg, state, onStateUpdate, onSelectDay, 
             </>
           ) : "Not confirmed by driver"}
         </p>
+        {leg === "dropoff" && rideStatus?.status === "unable_to_drop_off" && (
+          <div className="error-banner" role="alert">
+            <Icon name="alert" size={16} />
+            <span>
+              <strong>{t("dropoffExceptionTitle")}</strong>
+              {rideStatus.reason ? `: ${rideStatus.reason}` : ""}
+            </span>
+          </div>
+        )}
         {leg === "pickup" && currentTrip.schoolArrivedAt && rideStatus?.status === "picked_up" && (
           <div className="feedback" role="status">
             <Icon name="school" size={16} />

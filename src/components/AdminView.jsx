@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { api } from "../api/client.js";
+import { usePrefs } from "../hooks/usePreferences.js";
 import { formatShortDay } from "./TripToolbar.jsx";
 import { HistoryCard } from "./HistoryCard.jsx";
 import { Icon } from "./Icon.jsx";
@@ -44,6 +45,12 @@ export function AdminView({
   clearPickedPoint,
   onNotify
 }) {
+  const { t, intlLocale } = usePrefs();
+  const [resolveTarget, setResolveTarget] = useState(null);
+  const [resolveReason, setResolveReason] = useState("");
+  const [resolving, setResolving] = useState(false);
+  const [studentFormOpen, setStudentFormOpen] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const [name, setName] = useState("");
   const [accountMode, setAccountMode] = useState("new"); // "new" | "existing"
   const [accountEmail, setAccountEmail] = useState("");
@@ -211,8 +218,89 @@ export function AdminView({
     URL.revokeObjectURL(url);
   }
 
+  async function handleResolveAdminException(ex) {
+    if (!resolveReason.trim()) return;
+    setResolving(true);
+    try {
+      const next = await api.resolveException(ex.vanId, ex.studentId, state.day, resolveReason.trim());
+      onStateUpdate(next);
+      setResolveTarget(null);
+      setResolveReason("");
+      onNotify?.(`${t("droppedOff")}: ${ex.studentName}.`);
+    } catch (err) {
+      onNotify?.(err.message || "Could not resolve drop-off exception.");
+    } finally {
+      setResolving(false);
+    }
+  }
+
   return (
-    <div className="stack">
+    <div className="stack admin-grid">
+      {(state.exceptions || []).length > 0 && (
+        <section className="panel side-panel admin-full" aria-label={t("dropoffExceptionTitle")}>
+          <p className="eyebrow">ALERT</p>
+          <h2>{t("dropoffExceptionTitle")} ({state.exceptions.length})</h2>
+          <ul className="updates">
+            {state.exceptions.map((ex) => (
+              <li key={ex.studentId} className="unread">
+                <div style={{ width: "100%" }}>
+                  <strong>{ex.studentName}</strong>
+                  <small>
+                    {ex.vanCode} ·{" "}
+                    {new Intl.DateTimeFormat(intlLocale, {
+                      hour: "numeric",
+                      minute: "2-digit"
+                    }).format(ex.recordedAt)}
+                  </small>
+                  {ex.reason && <p>{ex.reason}</p>}
+                  {resolveTarget === ex.studentId ? (
+                    <div className="unable-form">
+                      <input
+                        type="text"
+                        maxLength={160}
+                        value={resolveReason}
+                        onChange={(e) => setResolveReason(e.target.value)}
+                        placeholder={t("safeHandoverPlaceholder")}
+                      />
+                      <button
+                        type="button"
+                        className="secondary"
+                        disabled={resolving || !resolveReason.trim()}
+                        onClick={() => handleResolveAdminException(ex)}
+                      >
+                        {t("saveReason")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        disabled={resolving}
+                        onClick={() => {
+                          setResolveTarget(null);
+                          setResolveReason("");
+                        }}
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="secondary"
+                      style={{ marginTop: "8px" }}
+                      onClick={() => {
+                        setResolveTarget(ex.studentId);
+                        setResolveReason("");
+                      }}
+                    >
+                      {t("resolveSafeHandover")}
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
       <section className="panel side-panel">
         <p className="eyebrow">FLEET OVERVIEW</p>
         <h2>School Vans ({state.vans.length})</h2>
@@ -253,13 +341,35 @@ export function AdminView({
       </section>
 
       <section className="panel side-panel">
-        <p className="eyebrow">ENROLLMENT & ROUTE</p>
-        <h2>Add student to {state.vans.find((v) => v.id === selectedVanId)?.code}</h2>
-        <p className="sub">
-          Every student gets a sign-in account and is added directly to the van’s route.
-        </p>
+        <button
+          type="button"
+          className="accordion-toggle"
+          aria-expanded={studentFormOpen}
+          onClick={() => {
+            const nextOpen = !studentFormOpen;
+            setStudentFormOpen(nextOpen);
+            if (!nextOpen) {
+              setPickMode?.(false);
+              clearPickedPoint?.();
+            }
+          }}
+        >
+          <div>
+            <p className="eyebrow">ENROLLMENT & ROUTE</p>
+            <h2>Add student to {state.vans.find((v) => v.id === selectedVanId)?.code}</h2>
+          </div>
+          <span className="accordion-chevron" aria-hidden="true">
+            {studentFormOpen ? "▾" : "▸"}
+          </span>
+        </button>
 
-        <form className="admin-form" onSubmit={handleAddStudent}>
+        {studentFormOpen && (
+          <>
+            <p className="sub">
+              Every student gets a sign-in account and is added directly to the van’s route.
+            </p>
+
+            <form className="admin-form" onSubmit={handleAddStudent}>
           <label className="field-label" htmlFor="new-student-name">
             Student name
           </label>
@@ -430,16 +540,38 @@ export function AdminView({
             <span>{adding ? "Adding..." : "Add student & update route"}</span>
           </button>
         </form>
+          </>
+        )}
       </section>
 
       <section className="panel side-panel">
-        <p className="eyebrow">SCHOOL CALENDAR</p>
-        <h2>Schedule & Holidays</h2>
-        <p className="sub">
-          Weekdays run automatically. Add holidays or special school days below.
-        </p>
+        <button
+          type="button"
+          className="accordion-toggle"
+          aria-expanded={calendarOpen}
+          onClick={() => setCalendarOpen((v) => !v)}
+        >
+          <div>
+            <p className="eyebrow">SCHOOL CALENDAR</p>
+            <h2>
+              Schedule & Holidays{" "}
+              {(state.calendarOverrides || []).length > 0 && (
+                <span className="mini-badge">{state.calendarOverrides.length}</span>
+              )}
+            </h2>
+          </div>
+          <span className="accordion-chevron" aria-hidden="true">
+            {calendarOpen ? "▾" : "▸"}
+          </span>
+        </button>
 
-        <form className="admin-form" onSubmit={handleSaveCalendar}>
+        {calendarOpen && (
+          <>
+            <p className="sub">
+              Weekdays run automatically. Add holidays or special school days below.
+            </p>
+
+            <form className="admin-form" onSubmit={handleSaveCalendar}>
           <label className="field-label" htmlFor="cal-date">
             Date
           </label>
@@ -488,7 +620,7 @@ export function AdminView({
               Sample CSV
             </button>
           </div>
-          <p className="sub">Import bulk holidays & working days from a `.csv` or `.json` file.</p>
+          <p className="sub">Import bulk holidays & working days from a CSV or JSON file.</p>
           <label className="upload-label" htmlFor="cal-upload">
             <span>{uploadingCal ? "Uploading..." : "Choose CSV or JSON file"}</span>
             <input
@@ -522,6 +654,8 @@ export function AdminView({
               </li>
             ))}
           </ul>
+        )}
+          </>
         )}
       </section>
 

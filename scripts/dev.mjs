@@ -2,8 +2,12 @@ import { spawn } from "node:child_process";
 
 const children = [];
 
-function start(cmd, args) {
-  const child = spawn(cmd, args, { stdio: "inherit", shell: true });
+function start(cmd, args, extraEnv = {}) {
+  const child = spawn(cmd, args, {
+    stdio: "inherit",
+    shell: true,
+    env: { ...process.env, ...extraEnv }
+  });
   children.push(child);
   child.on("exit", (code) => {
     for (const c of children) {
@@ -20,5 +24,7 @@ process.on("SIGINT", () => {
   process.exit(0);
 });
 
-start("node", ["server/index.js"]);
+start("node", ["server/index.js"], {
+  ENABLE_SIMULATED_TICK: process.env.ENABLE_SIMULATED_TICK ?? "true"
+});
 start("npx", ["vite"]);

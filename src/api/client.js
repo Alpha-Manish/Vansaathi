@@ -60,15 +60,21 @@ export const api = {
       method: "POST",
       body: JSON.stringify({})
     }),
-  recordRiderStatus: (vanId, studentId, day, leg, status) =>
+  recordRiderStatus: (vanId, studentId, day, leg, status, reason = "") =>
     request(`/api/trips/${encodeURIComponent(vanId)}/rider-status`, {
       method: "POST",
       body: JSON.stringify({
         studentId,
         day,
         leg,
-        status: status || (leg === "pickup" ? "picked_up" : "dropped_off")
+        status: status || (leg === "pickup" ? "picked_up" : "dropped_off"),
+        ...(reason ? { reason } : {})
       })
+    }),
+  resolveException: (vanId, studentId, day, reason) =>
+    request(`/api/trips/${encodeURIComponent(vanId)}/resolve-exception`, {
+      method: "POST",
+      body: JSON.stringify({ studentId, day, reason })
     }),
   sendLocation: (vanId, leg, position, tripStartedAt, signal) =>
     request(`/api/trips/${encodeURIComponent(vanId)}/location`, {
@@ -80,6 +86,11 @@ export const api = {
       signal
     }),
   history: () => request("/api/history"),
+  notifications: () => request("/api/notifications"),
+  markNotificationRead: (id) =>
+    request(`/api/notifications/${encodeURIComponent(id)}/read`, { method: "POST" }),
+  markAllNotificationsRead: () =>
+    request("/api/notifications/read-all", { method: "POST" }),
   addFamily: (payload) =>
     request("/api/admin/families", {
       method: "POST",

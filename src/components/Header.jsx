@@ -6,9 +6,12 @@ export function Header({
   user,
   activeTripLabel,
   unreadCount,
+  notifUnreadCount = 0,
   onLogout,
   onOpenSettings,
-  settingsBtnRef
+  settingsBtnRef,
+  onOpenNotifications,
+  notifBtnRef
 }) {
   const { t } = usePrefs();
   const roleLabel =
@@ -49,6 +52,19 @@ export function Header({
                 <strong>{user.name}</strong>
                 <small>{roleLabel}</small>
               </span>
+              {onOpenNotifications && (
+                <button
+                  ref={notifBtnRef}
+                  type="button"
+                  className="settings-btn notif-btn"
+                  onClick={onOpenNotifications}
+                  aria-label={`${t("notifications")}${notifUnreadCount > 0 ? ` (${notifUnreadCount})` : ""}`}
+                  title={t("notifications")}
+                >
+                  <Icon name="bell" size={17} />
+                  {notifUnreadCount > 0 && <span className="notif-badge">{notifUnreadCount}</span>}
+                </button>
+              )}
               {onOpenSettings && (
                 <button
                   ref={settingsBtnRef}
